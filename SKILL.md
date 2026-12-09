@@ -8,17 +8,18 @@ description: Use when asked to create or edit an evidence-traceable scientific d
 2. Run `python3 /skills/weekly-skill/run.py --case /input/case.json --out /app/output`. This saves `probe.json`, source manifest, intermediate files and an honest early result for one case only.
 3. Read the original material and `/app/output/materials.json`. Use PDF rendering/OCR when text extraction is insufficient. Heuristic relations are only a fallback, not a substitute for scientific reading.
 4. Create `/app/work/graph.json` using `schema/graph.schema.json` and `examples/`. Select exactly one mode: `concept`, `chart`, `pathway`, or `edit`. Set canvas, font, language and export constraints from the case, not from assumptions.
-5. Attach unique `{source,page,quote}`. Preserve direction and use only activate/inhibit/bind/modify/transport/contain/sequence; entity, exact verb and object must share one unnegated proposition. Compartment membership needs explicit location evidence (`zone_evidence` if separate); reject ambiguous sources.
+5. Attach unique `{source,page,quote}`. Use semantic agent→target in `src/dst` even when `direction=reverse` marks passive syntax. Map exact verbs only to activate/inhibit/bind/modify/transport/contain/sequence; both endpoints share one unnegated proposition. Compartment membership needs explicit location evidence (`zone_evidence` if separate); reject ambiguous sources.
 6. For charts, map points to `{table,column,x_column,row}`; keep units/counts exact and bind errors/n to exact source columns and meanings. Annotations need source-mentioned `targets`; significance needs two. One graph drives marks, labels, axes, legend and `data_map.json`; never calculate unrequested statistics.
 7. Use `kind=edit`, original `source_svg` and existing element IDs for source-preserving edits. New scientific text needs new evidence; style edits need a reason. Do not edit data geometry or coordinates: rebuild through graph. Preserve unrelated elements.
 8. Run `python3 /skills/weekly-skill/run.py --case /input/case.json --out /app/output --graph /app/work/graph.json`. If content changes, update the graph and rerun rather than manually desynchronizing SVG, exports and mappings.
-9. Inspect the rendered PNG/PDF and `result.json`. Check direction, missing entities, occlusion, labels, legends, units, overflow and all original `output_contract` keys. Iterate while the budget permits; report removals honestly.
+9. Default to SVG/PDF/RGB 200 dpi PNG. Honor case DPI, EPS/TIFF and CMYK/grayscale requirements; actual converters and read-back checks must pass, never rename extensions.
+10. Inspect the rendered PNG/PDF and `result.json`. Check direction, missing entities, occlusion, labels, legends, units, overflow and all original `output_contract` keys. Iterate while the budget permits; report removals honestly.
 
 ## Validation
 - `case_id` and every original `output_contract` key occur at the result root; `parse.status` and `case_status` are separate.
 - Independent quote lookup passes for every entity, relation, compartment, series, data point, non-generic axis and scientific edit.
 - Relation endpoints close only over retained entities; visual arrows/T-ends/direction match their semantic kind.
-- `figure.svg` has editable `<text>`, unique ids and semantic layers; PDF opens and fonts are inspected; PNG is a non-blank 200 dpi render.
+- `figure.svg` has editable `<text>`, unique ids and semantic layers; PDF opens and fonts are inspected; non-blank PNG meets requested DPI, and required EPS/TIFF/color targets are read back.
 - Chart marks map one-to-one to table/column/row/value; data edits reproduce synchronized exports and `data_map.json`.
 - Only fully sourced content and passing critical checks may be `complete`; otherwise use `incomplete`, `blocked`, or `failed` with exact reasons.
 

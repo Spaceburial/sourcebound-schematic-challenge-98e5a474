@@ -151,12 +151,201 @@ def verify_svg(out: str | Path, graph: dict[str, Any], render_info: dict[str, An
     return checks
 
 
-def verify_exports(out: str | Path, render_info: dict[str, Any]) -> list[dict[str, Any]]:
+def _pdf_stream_data(reference: Any) -> bytes:
+    if reference is None:
+        return b""
+    value = reference.get_object() if hasattr(reference, "get_object") else reference
+    if isinstance(value, (list, tuple)):
+        return b"\n".join(_pdf_stream_data(item) for item in value)
+    if hasattr(value, "get_data"):
+        try:
+            return value.get_data()
+        except Exception:
+            return b""
+    return b""
+
+
+def _pdf_content_tokens(data: bytes):
+    delimiters = b"()<>[]{}/% \t\r\n\f\x00"
+    index = 0
+    inline_image = False
+    while index < len(data):
+        char = data[index:index + 1]
+        if char.isspace():
+            index += 1
+            continue
+        if char == b"%":
+            end = data.find(b"\n", index + 1)
+            index = len(data) if end < 0 else end + 1
+            continue
+        if char == b"(":
+            depth = 1
+            index += 1
+            while index < len(data) and depth:
+                if data[index:index + 1] == b"\\":
+                    index += 2
+                elif data[index:index + 1] == b"(":
+                    depth += 1
+                    index += 1
+                elif data[index:index + 1] == b")":
+                    depth -= 1
+                    index += 1
+                else:
+                    index += 1
+            continue
+        if char == b"<" and data[index:index + 2] != b"<<":
+            end = data.find(b">", index + 1)
+            index = len(data) if end < 0 else end + 1
+            continue
+        if char == b"/":
+            index += 1
+            start = index
+            while index < len(data) and data[index] not in delimiters:
+                index += 1
+            yield b"/" + data[start:index]
+            continue
+        if char in b"[]{}" or data[index:index + 2] in (b"<<", b">>"):
+            width = 2 if data[index:index + 2] in (b"<<", b">>") else 1
+            yield data[index:index + width]
+            index += width
+            continue
+        start = index
+        while index < len(data) and data[index] not in delimiters:
+            index += 1
+        token = data[start:index]
+        if not token:
+            index += 1
+            continue
+        if token == b"BI":
+            inline_image = True
+        elif token == b"ID" and inline_image:
+            image_end = re.search(rb"(?:\s|^)EI(?=\s|$)", data[index:])
+            if image_end:
+                index += image_end.end()
+            inline_image = False
+        yield token
+
+
+def _count_pdf_color_tokens(data: bytes, counts: dict[str, int]) -> None:
+    named_spaces = {b"/DeviceRGB": "rgb_named", b"/DeviceCMYK": "cmyk_named", b"/DeviceGray": "gray_named"}
+    fill_space = stroke_space = None
+    stack: list[tuple[str | None, str | None]] = []
+    previous = None
+    for token in _pdf_content_tokens(data):
+        if token == b"q":
+            stack.append((fill_space, stroke_space))
+        elif token == b"Q" and stack:
+            fill_space, stroke_space = stack.pop()
+        elif token in (b"cs", b"CS"):
+            space = named_spaces.get(previous)
+            if space is None:
+                counts["unknown_cs"] += 1
+            if token == b"cs":
+                fill_space = space
+            else:
+                stroke_space = space
+        elif token in (b"sc", b"scn", b"SC", b"SCN"):
+            space = fill_space if token in (b"sc", b"scn") else stroke_space
+            if space:
+                counts[space] += 1
+        elif token in (b"rg", b"RG"):
+            counts[token.decode()] += 1
+            if token == b"rg":
+                fill_space = "rgb_named"
+            else:
+                stroke_space = "rgb_named"
+        elif token in (b"k", b"K"):
+            counts[token.decode()] += 1
+            if token == b"k":
+                fill_space = "cmyk_named"
+            else:
+                stroke_space = "cmyk_named"
+        elif token in (b"g", b"G"):
+            counts[token.decode()] += 1
+            if token == b"g":
+                fill_space = "gray_named"
+            else:
+                stroke_space = "gray_named"
+        if token not in (b"cs", b"CS"):
+            previous = token
+
+
+def _pdf_vector_color_counts(reader: Any) -> dict[str, int]:
+    counts = {operator: 0 for operator in ("rg", "RG", "k", "K", "g", "G", "rgb_named", "cmyk_named", "gray_named", "unknown_cs")}
+    scanned: set[tuple[int, int]] = set()
+
+    def scan_stream(reference: Any, depth: int = 0) -> None:
+        if depth > 8:
+            return
+        value = reference.get_object() if hasattr(reference, "get_object") else reference
+        indirect = getattr(value, "indirect_reference", None)
+        marker = (getattr(indirect, "idnum", -1), getattr(indirect, "generation", -1))
+        if indirect is not None and marker in scanned:
+            return
+        if indirect is not None:
+            scanned.add(marker)
+        data = _pdf_stream_data(value)
+        _count_pdf_color_tokens(data, counts)
+        resources = value.get("/Resources") if hasattr(value, "get") else None
+        resources = resources.get_object() if hasattr(resources, "get_object") else resources
+        xobjects = resources.get("/XObject") if hasattr(resources, "get") else None
+        if xobjects:
+            for child in xobjects.get_object().values():
+                obj = child.get_object()
+                if obj.get("/Subtype") == "/Form":
+                    scan_stream(child, depth + 1)
+
+    for page in reader.pages:
+        scan_stream(page.get("/Contents"))
+        resources = page.get("/Resources")
+        resources = resources.get_object() if hasattr(resources, "get_object") else resources
+        xobjects = resources.get("/XObject") if hasattr(resources, "get") else None
+        if xobjects:
+            for child in xobjects.get_object().values():
+                obj = child.get_object()
+                if obj.get("/Subtype") == "/Form":
+                    scan_stream(child)
+    return counts
+
+
+def _eps_color_counts(data: bytes) -> dict[str, int]:
+    counts = {"rgb": 0, "cmyk": 0, "gray": 0, "pages": 0}
+    names = {b"/DeviceRGB": "rgb", b"/RGB": "rgb", b"/DeviceCMYK": "cmyk", b"/CMYK": "cmyk", b"/DeviceGray": "gray", b"/DeviceGrey": "gray", b"/G": "gray"}
+    operators = {b"setrgbcolor": "rgb", b"setcmykcolor": "cmyk", b"setgray": "gray", b"setgrey": "gray"}
+    pages = list(re.finditer(rb"(?m)^%%Page:\s*\d+", data))
+    for index, page in enumerate(pages):
+        end = pages[index + 1].start() if index + 1 < len(pages) else len(data)
+        content = data[page.end():end]
+        counts["pages"] += 1
+        previous = None
+        in_image_parameters = False
+        for token in _pdf_content_tokens(content):
+            if token == b"BI":
+                in_image_parameters = True
+            if token in (b"ID", b"image", b"imagemask"):
+                in_image_parameters = False
+            if token in operators:
+                counts[operators[token]] += 1
+            elif token == b"setcolorspace" and previous in names:
+                counts[names[previous]] += 1
+            elif in_image_parameters and previous == b"/CS" and token in names:
+                counts[names[token]] += 1
+            if token not in (b"CS", b"cs"):
+                previous = token
+    return counts
+
+
+def verify_exports(out: str | Path, render_info: dict[str, Any], requirements: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     output = Path(out)
     pdf, png = output / "figure.pdf", output / "figure.png"
+    req = requirements or {}
+    expected_dpi = int(req.get("png_dpi", 200))
+    color_space = str(req.get("color_space", "rgb")).casefold()
+    png_dimensions: tuple[int, int] | None = None
     checks = []
     if pdf.is_file() and pdf.stat().st_size > 500:
         detail = {"bytes": pdf.stat().st_size}
+        reader = None
         try:
             from pypdf import PdfReader  # type: ignore
             reader = PdfReader(str(pdf))
@@ -172,6 +361,24 @@ def verify_exports(out: str | Path, render_info: dict[str, Any]) -> list[dict[st
             checks.append({"check": "PDF font embedding", "result": "pass" if rows and not not_embedded else "warning" if not rows else "fail", "font_rows": rows, "not_embedded": not_embedded})
         else:
             checks.append({"check": "PDF font embedding", "result": "unavailable", "detail": "pdffonts command not installed"})
+        if reader is not None and color_space in ("cmyk", "grayscale"):
+            color_counts = _pdf_vector_color_counts(reader)
+            rgb_ops = color_counts["rg"] + color_counts["RG"] + color_counts["rgb_named"]
+            cmyk_ops = color_counts["k"] + color_counts["K"] + color_counts["cmyk_named"]
+            gray_ops = color_counts["g"] + color_counts["G"] + color_counts["gray_named"]
+            unknown_spaces = color_counts["unknown_cs"]
+            image_colors = []
+            if shutil.which("pdfimages"):
+                code, text = _run(["pdfimages", "-list", str(pdf)])
+                if code == 0:
+                    for line in text.splitlines():
+                        match = re.match(r"^\s*\d+\s+\d+\s+\w+\s+\d+\s+\d+\s+(\w+)\s+", line)
+                        if match:
+                            image_colors.append(match.group(1).casefold())
+            allowed_images = {"cmyk", "gray", "mono"} if color_space == "cmyk" else {"gray", "mono"}
+            image_ok = all(color in allowed_images for color in image_colors)
+            vector_ok = rgb_ops == 0 and cmyk_ops > 0 and unknown_spaces == 0 if color_space == "cmyk" else rgb_ops == 0 and cmyk_ops == 0 and gray_ops > 0 and unknown_spaces == 0
+            checks.append({"check": "PDF vector and raster colors match requested color space", "result": "pass" if vector_ok and image_ok else "fail", "target": color_space, "operators": color_counts, "image_colors": image_colors, "allowed_image_colors": sorted(allowed_images)})
     else:
         checks.append({"check": "PDF opens and has a page", "result": "fail", "detail": "figure.pdf missing or empty"})
     if png.is_file() and png.stat().st_size >= 1024:
@@ -185,14 +392,52 @@ def verify_exports(out: str | Path, render_info: dict[str, Any]) -> list[dict[st
                 expected = render_info.get("width", 1) / render_info.get("height", 1)
                 nonblank = extrema[1] - extrema[0] > 25 and stat.stddev[0] > 2
                 aspect_ok = abs(aspect - expected) / expected < 0.03
+                png_dimensions = (image.width, image.height)
+                dpi_values = image.info.get("dpi", ())
+                observed_dpi = float(sum(dpi_values) / len(dpi_values)) if isinstance(dpi_values, (tuple, list)) and dpi_values else 0.0
+                dpi_ok = abs(observed_dpi - expected_dpi) <= 0.1
+                expected_png_mode = "L" if color_space == "grayscale" else None
+                mode_ok = image.mode == "L" if expected_png_mode else image.mode in ("RGB", "RGBA", "P")
                 checks.extend([
                     {"check": "PNG is non-blank", "result": "pass" if nonblank else "fail", "bytes": png.stat().st_size, "dimensions": [image.width, image.height], "grayscale_extrema": list(extrema), "stddev": stat.stddev[0]},
                     {"check": "PNG aspect ratio matches editable source", "result": "pass" if aspect_ok else "warning", "actual": aspect, "expected": expected},
+                    {"check": "PNG resolution matches requested DPI", "result": "pass" if dpi_ok else "fail", "actual": observed_dpi, "expected": expected_dpi, "metadata_dpi": list(dpi_values) if isinstance(dpi_values, (tuple, list)) else str(dpi_values)},
+                    {"check": "PNG color mode matches export target", "result": "pass" if mode_ok else "fail", "actual": image.mode, "expected": expected_png_mode or "RGB-compatible preview"},
                 ])
         except Exception as exc:
             checks.append({"check": "PNG is non-blank", "result": "warning", "detail": f"PIL inspection unavailable: {type(exc).__name__}: {exc}", "bytes": png.stat().st_size})
     else:
         checks.append({"check": "PNG is non-blank", "result": "fail", "detail": "figure.png missing or smaller than 1 KiB"})
+
+    required_formats = {str(value).casefold() for value in req.get("formats", ["svg", "pdf", "png"])}
+    expected_files = {"svg": output / "figure.svg", "pdf": pdf, "png": png, "eps": output / "figure.eps", "tiff": output / "figure.tiff", "tif": output / "figure.tiff"}
+    missing_exports = sorted(name for name in required_formats if name not in expected_files or not expected_files[name].is_file())
+    checks.append({"check": "requested export format files present", "result": "pass" if not missing_exports else "fail", "required": sorted(required_formats), "missing": missing_exports})
+    if "eps" in required_formats:
+        eps = output / "figure.eps"
+        eps_data = eps.read_bytes() if eps.is_file() else b""
+        eps_colors = _eps_color_counts(eps_data)
+        eps_syntax = bool(re.match(rb"^%!PS-Adobe[^\r\n]*EPSF-", eps_data)) and bool(re.search(rb"(?m)^%%BoundingBox:\s*[-+\d.]+\s*[-+\d.]+\s*[-+\d.]+\s*[-+\d.]+", eps_data[:4096])) and eps_colors["pages"] > 0
+        if color_space == "grayscale":
+            eps_color_ok = eps_colors["gray"] > 0 and eps_colors["rgb"] == eps_colors["cmyk"] == 0
+        else:
+            eps_color_ok = (eps_colors["cmyk"] > 0 and eps_colors["rgb"] == 0) if color_space == "cmyk" else (eps_colors["rgb"] > 0 and eps_colors["cmyk"] == 0)
+        eps_ok = eps_syntax and eps_color_ok
+        checks.append({"check": "EPS contains valid content in the requested color space", "result": "pass" if eps_ok else "fail", "bytes": len(eps_data), "epsf_structure": eps_syntax, "target": color_space, "page_colors": eps_colors})
+    if "tiff" in required_formats or "tif" in required_formats:
+        tiff = output / "figure.tiff"
+        try:
+            from PIL import Image  # type: ignore
+            with Image.open(tiff) as image:
+                image_format = image.format
+                target_mode = "CMYK" if color_space == "cmyk" else "L" if color_space == "grayscale" else "RGB"
+                dpi_values = image.info.get("dpi", ())
+                observed_dpi = float(sum(dpi_values) / len(dpi_values)) if isinstance(dpi_values, (tuple, list)) and dpi_values else 0.0
+                dimensions_ok = png_dimensions is None or (image.width, image.height) == png_dimensions
+                tiff_ok = image_format == "TIFF" and image.mode == target_mode and abs(observed_dpi - expected_dpi) <= 0.1 and dimensions_ok
+                checks.append({"check": "TIFF format, color mode, dimensions and DPI match target", "result": "pass" if tiff_ok else "fail", "format": image_format, "mode": image.mode, "expected_mode": target_mode, "dimensions": [image.width, image.height], "expected_dimensions": list(png_dimensions) if png_dimensions else None, "dpi": observed_dpi, "expected_dpi": expected_dpi})
+        except Exception as exc:
+            checks.append({"check": "TIFF format, color mode, dimensions and DPI match target", "result": "fail", "detail": f"{type(exc).__name__}: {exc}"})
     return checks
 
 
@@ -222,7 +467,7 @@ def annotation_checks(graph: dict[str, Any], render_info: dict[str, Any]) -> lis
 
 
 def critical_pass(checks: list[dict[str, Any]]) -> bool:
-    optional_export_attempts = ("export PDF via", "render 200 dpi PNG via", "render PNG directly via")
+    optional_export_attempts = ("export PDF via", "render PNG via", "render PNG directly via")
     for check in checks:
         name = str(check.get("check", ""))
         result = check.get("result")

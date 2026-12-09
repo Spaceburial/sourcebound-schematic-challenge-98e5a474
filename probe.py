@@ -19,7 +19,7 @@ def probe_environment(out: str | Path) -> dict:
             libraries[name] = bool(importlib.util.find_spec(name))
         except (ImportError, ValueError):
             libraries[name] = False
-    commands = {name: shutil.which(name) for name in ("libreoffice", "soffice", "pdftoppm", "pdftotext", "pdfinfo", "pdffonts", "rsvg-convert", "fc-list", "fc-match", "tesseract")}
+    commands = {name: shutil.which(name) for name in ("libreoffice", "soffice", "pdftoppm", "pdftotext", "pdfinfo", "pdffonts", "pdftops", "pdfimages", "gs", "rsvg-convert", "fc-list", "fc-match", "tesseract")}
     fonts = []
     if commands.get("fc-list"):
         try:

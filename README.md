@@ -37,7 +37,7 @@ python3 run.py --case /input/case.json --out /app/output \
 }
 ```
 
-上图仅为接口片段，单独运行还需完整材料及另一个实体。合法关系为 `activate / inhibit / bind / modify / transport / contain / sequence`。边方向由原文主宾语决定；关系主语、原文动词和宾语必须来自同一命题，明确否定和跨句拼接的关系会被拒绝。结合默认双向，抑制用 T 端，转运用粗虚线，包含与时序有独立端点编码。平行和反向关系使用独立端口。区室成员需要未否定的包含、定位或直接区室修饰证据；可用独立 `zone_evidence`，不充分的节点进入 `Compartment not specified`。
+上图仅为接口片段，单独运行还需完整材料及另一个实体。合法关系为 `activate / inhibit / bind / modify / transport / contain / sequence`。边方向由原文主宾语决定。`src/dst` 始终表示语义上的作用者/受作用者；`direction=reverse` 只描述原句的被动或倒装顺序，不交换科学端点。例如 `D is activated by B and C` 生成 `B→D` 与 `C→D`。关系主语、原文动词和宾语必须来自同一命题，明确否定和跨句拼接的关系会被拒绝。合法的并列省略可共享动词，例如 `A activates B and C`，但不能把下一分句 `C activates D` 中的 `C` 错绑到前一动词。结合默认双向，抑制用 T 端，转运用粗虚线，包含与时序有独立端点编码。平行和反向关系使用独立端口。区室成员需要未否定的包含、定位或直接区室修饰证据；可用独立 `zone_evidence`，不充分的节点进入 `Compartment not specified`。
 
 图表使用 `series[{name,rows,evidence}]`；每个点为 `{x,y,source:{table,column,x_column,row}}`。脚本从材料补齐源行并同时校验 x、y、系列名和非通用轴标题；同一柱图系列不允许重复 X 导致柱形遮挡。误差值另需 `error_column/error_label` 和表头证据，样本量另需 `n_column` 与源行证据，误差含义显示在图例中。科学标注需 `targets`，显著性至少有两个比较对象，且对象名称出现在引文中。刻度依据数据显示坐标，数据标签保留源数值文本。修改数据后从同一 graph 重绘，图元、数值标签、坐标、图例和 `data_map.json` 一起更新。
 
@@ -59,7 +59,8 @@ python3 run.py --case /input/case.json --out /app/output \
 | 文件 | 内容 |
 |---|---|
 | `figure.svg` | `layer-background / layer-edges / layer-nodes / layer-labels` 或图表图层；可编辑文字、唯一 id、元素内来源描述 |
-| `figure.pdf` / `figure.png` | 真实 PDF 及 200 dpi 预览 |
+| `figure.pdf` / `figure.png` | 真实 PDF 及默认 200 dpi、可由 case 调整的 PNG 预览 |
+| `figure.eps` / `figure.tiff` | 仅在 case 明确要求时生成；EPSF、TIFF 格式、DPI 与色彩模式均回读检查 |
 | `brief.json` / `graph.json` | 任务约束与规范化中间表示；布局也写入 graph |
 | `materials.json` | 原页文本、段落、表格、来源版本与 SHA-256 |
 | `entities.json` / `relations.json` / `evidence.json` | 可复核科学元素表 |
@@ -71,7 +72,7 @@ python3 run.py --case /input/case.json --out /app/output \
 
 ## 依赖与降级
 
-核心解析仅依赖 Python 3.10+ 标准库。PIL 用于真实字体量宽和 PNG 检查，fontTools 可用于进一步字体诊断，pypdf 是 PDF 文本/打开检查的备选。PDF 依次尝试 CairoSVG、`rsvg-convert`、LibreOffice、PyMuPDF；PNG 依次尝试 `pdftoppm`、PyMuPDF、CairoSVG。每次尝试写入 `verification`。字体经 fontconfig 发现并执行 CJK 回退；缺字体或导出器不会触发运行期联网安装。
+核心解析仅依赖 Python 3.10+ 标准库。PIL 用于真实字体量宽、位图检查和 TIFF 导出，fontTools 可用于进一步字体诊断，pypdf 是 PDF 文本/打开检查的备选。PDF 依次尝试 CairoSVG、`rsvg-convert`、LibreOffice、PyMuPDF；PNG 依次尝试 `pdftoppm`、PyMuPDF、CairoSVG。默认 PNG 为 RGB/200 dpi；从 case 的 `export`、`constraints` 或输出约束读取 DPI、格式和色彩空间。明确要求时，以 Ghostscript 转换 CMYK/灰度 PDF，以 Ghostscript `eps2write` 生成具有实际目标色彩模式的 EPS，以 PIL 生成 LZW TIFF，并独立验证 PDF 向量/图像颜色、PNG/TIFF 尺寸、DPI、模式及 EPS 页面结构和颜色。EPS 当前是按页栅格化的补充格式；可编辑矢量源始终为 SVG。PNG 元数据在降级渲染后显式规范化，避免几何尺寸达标而 DPI 元数据缺失。每次尝试写入 `verification`。字体经 fontconfig 发现并执行 CJK 回退；缺少目标导出器或转换失败会保留非完成状态，不会触发运行期联网安装。
 
 ## 示例与自检
 

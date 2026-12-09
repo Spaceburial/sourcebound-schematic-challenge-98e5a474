@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 sys.dont_write_bytecode = True
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent
-GENERATED_FILENAMES = ("result.json", "probe.json", "materials.json", "brief.json", "graph.json", "entities.json", "relations.json", "evidence.json", "data_map.json", "annotation_check.json", "figure.svg", "figure.pdf", "figure.png")
+GENERATED_FILENAMES = ("result.json", "probe.json", "materials.json", "brief.json", "graph.json", "entities.json", "relations.json", "evidence.json", "data_map.json", "annotation_check.json", "figure.svg", "figure.pdf", "figure.png", "figure.eps", "figure.tiff", "figure.tif")
 _ACTIVE: dict[str, Any] = {}
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -61,6 +62,75 @@ def requested_font(bundle: dict[str, Any], raw: dict[str, Any] | None) -> str:
             if isinstance(container.get(key), str) and container[key].strip():
                 return container[key].strip()
     return "DejaVu Sans"
+
+
+def requested_exports(bundle: dict[str, Any], raw: dict[str, Any] | None) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    graph = raw or {}
+    case = bundle.get("case", {})
+    output = case.get("output") if isinstance(case.get("output"), dict) else {}
+    contract = bundle.get("contract") if isinstance(bundle.get("contract"), dict) else None
+    contract_exports = contract.get("export") if contract and isinstance(contract.get("export"), dict) else (contract if contract and not ({"properties", "$schema"} & set(contract)) else None)
+    containers = [graph.get("export"), graph.get("constraints"), case.get("constraints"), case.get("export"), output.get("export"), contract_exports]
+    dpi_values: list[Any] = []
+    format_values: list[Any] = []
+    color_values: list[Any] = []
+
+    def visit(value: Any, depth: int = 0) -> None:
+        if depth > 6 or not isinstance(value, dict) or ({"properties", "$schema"} & set(value)):
+            return
+        for key, item in value.items():
+            normalized = str(key).casefold().replace("-", "_")
+            if normalized == "properties":
+                continue
+            if normalized in ("dpi", "png_dpi", "raster_dpi", "resolution_dpi"):
+                dpi_values.append(item)
+            elif normalized in ("format", "formats", "export_format", "export_formats", "file_formats", "required_formats", "exports", "extensions"):
+                format_values.append(item)
+            elif normalized in ("color_space", "colour_space", "color_mode", "colour_mode"):
+                color_values.append(item)
+            if isinstance(item, dict):
+                visit(item, depth + 1)
+            elif isinstance(item, list):
+                for child in item:
+                    visit(child, depth + 1)
+
+    for container in containers:
+        visit(container)
+    issues: list[dict[str, str]] = []
+    png_dpi = 200
+    if dpi_values:
+        raw_dpi = dpi_values[-1]
+        try:
+            matched = re.search(r"[+-]?\d+(?:\.\d+)?", str(raw_dpi))
+            numeric = float(matched.group()) if matched else float("nan")
+            if not numeric.is_integer() or not 72 <= numeric <= 1200:
+                raise ValueError
+            png_dpi = int(numeric)
+        except (ValueError, TypeError):
+            issues.append({"field": "export.png_dpi", "reason": f"Requested DPI must be an integer from 72 to 1200; received {raw_dpi!r}"})
+    required_formats = {"svg", "pdf", "png"}
+    for value in format_values:
+        for leaf in value if isinstance(value, list) else [value]:
+            text = str(leaf)
+            pattern = r"(?i)(?<![a-z])(svg|pdf|png|eps|tiff|tif)(?![a-z])"
+            found = re.findall(pattern, text)
+            remainder = re.sub(pattern, " ", text)
+            wrappers = {"dpi", "rgb", "cmyk", "gray", "grey", "grayscale", "greyscale", "at", "and", "or", "with", "file", "files", "figure", "format", "formats", "export", "exports", "output", "outputs", "resolution", "preview", "image", "application", "raster", "vector"}
+            unsupported = sorted({word for word in re.findall(r"[A-Za-z][A-Za-z0-9_.-]*", remainder) if word.casefold() not in wrappers})
+            if unsupported or (not found and text.strip()):
+                issues.append({"field": "export.formats", "reason": f"Unsupported requested export format in {text[:200]!r}: {', '.join(unsupported) or 'no supported target'}"})
+            for item in found:
+                required_formats.add("tiff" if item.casefold() == "tif" else item.casefold())
+    color_space = "rgb"
+    if color_values:
+        requested = str(color_values[-1]).strip().casefold()
+        aliases = {"rgb": "rgb", "srgb": "rgb", "devicergb": "rgb", "cmyk": "cmyk", "devicecmyk": "cmyk", "gray": "grayscale", "grey": "grayscale", "greyscale": "grayscale", "grayscale": "grayscale", "devicegray": "grayscale", "devicegrey": "grayscale"}
+        if requested not in aliases:
+            issues.append({"field": "export.color_space", "reason": f"Unsupported color space {requested!r}; supported targets are rgb, grayscale and cmyk"})
+            color_space = requested or "unknown"
+        else:
+            color_space = aliases[requested]
+    return {"png_dpi": png_dpi, "formats": sorted(required_formats), "color_space": color_space}, issues
 
 
 def normalize_workorder(value: str | None) -> str | None:
@@ -167,6 +237,8 @@ def main(argv: list[str] | None = None) -> int:
     dump_json(out / "materials.json", materials_manifest(bundle))
     result["missing_information"].extend(supplied_errors)
     workorder = normalize_workorder(args.workorder or bundle.get("case", {}).get("workorder"))
+    export_requirements, export_issues = requested_exports(bundle, raw_graph or raw_graph_from_case(bundle))
+    result["missing_information"].extend(export_issues)
     brief = {
         "case_id": bundle["case_id"],
         "task": bundle["task"],
@@ -174,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
         "output_contract_fields": bundle["contract_fields"],
         "source_versions": source_manifest(bundle),
         "requested_font": requested_font(bundle, raw_graph or raw_graph_from_case(bundle)),
-        "exports": {"svg": True, "pdf": True, "png_dpi": 200},
+        "exports": export_requirements,
         "single_case": True,
     }
     dump_json(out / "brief.json", brief)
@@ -229,12 +301,12 @@ def main(argv: list[str] | None = None) -> int:
         dump_json(out / "annotation_check.json", annotation_checks(graph, render_info))
 
     if (out / "figure.svg").is_file():
-        artifact, export_checks = export_figure(out / "figure.svg", out)
+        artifact, export_checks = export_figure(out / "figure.svg", out, brief["exports"])
         verification = []
         verification.extend(edit_checks)
         verification.extend(export_checks)
         verification.extend(verify_svg(out, graph, render_info, font))
-        verification.extend(verify_exports(out, render_info))
+        verification.extend(verify_exports(out, render_info, brief["exports"]))
         if graph.get("kind") == "chart":
             if render_info.get("palette_check"):
                 verification.append(render_info["palette_check"])

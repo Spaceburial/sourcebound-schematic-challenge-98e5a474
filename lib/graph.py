@@ -48,9 +48,9 @@ def canonical_kind(value: Any) -> str | None:
             normalized_verb = normalize_text(verb)
             if phrase == normalized_verb or phrase.startswith(normalized_verb + " "):
                 return action
-    passive = re.search(r"\b(activated|inhibited|suppressed|repressed|phosphorylated|ubiquitinated|acetylated|methylated|transported|translocated)\b", phrase)
+    passive = re.search(r"\b(activated|stimulated|upregulated|promoted|enhanced|induced|downregulated|inhibited|suppressed|repressed|blocked|bound|interacted|associated|complexed|dephosphorylated|phosphorylated|ubiquitinated|acetylated|methylated|transported|translocated|exported|imported|contained|included|comprised)\b", phrase)
     if passive:
-        return {"activated": "activate", "inhibited": "inhibit", "suppressed": "inhibit", "repressed": "inhibit", "phosphorylated": "modify", "ubiquitinated": "modify", "acetylated": "modify", "methylated": "modify", "transported": "transport", "translocated": "transport"}[passive.group(1)]
+        return {"activated": "activate", "stimulated": "activate", "upregulated": "activate", "promoted": "activate", "enhanced": "activate", "induced": "activate", "downregulated": "inhibit", "inhibited": "inhibit", "suppressed": "inhibit", "repressed": "inhibit", "blocked": "inhibit", "bound": "bind", "interacted": "bind", "associated": "bind", "complexed": "bind", "dephosphorylated": "modify", "phosphorylated": "modify", "ubiquitinated": "modify", "acetylated": "modify", "methylated": "modify", "transported": "transport", "translocated": "transport", "exported": "transport", "imported": "transport", "contained": "contain", "included": "contain", "comprised": "contain"}[passive.group(1)]
     return None
 
 
@@ -61,12 +61,52 @@ def _negated_before(text: str) -> bool:
     return bool(re.search(r"(?:不再|从未|未|没有|无法|不能|不(?!仅|但))[\u4e00-\u9fff\w\s]{0,12}$", before))
 
 
+FINITE_PREDICATE = re.compile(r"\b(?:is|are|was|were|be|been|being|has|have|had|does?|did|can|could|will|would|may|might|must|shall|should|regulates?|modulates?|controls?|mediates?|signals?|responds?|expresses?|localizes?|accumulates?|changes?|increases?|decreases?|reduces?|remains?|observed|measured|reported|showed|shows?|demonstrates?)\b|(?:位于|存在|表达|观察|测定|显示|表明|调节|介导|响应)", re.I)
+
+
 def _evidence_clauses(quote: str) -> list[str]:
-    return [part.strip() for part in re.split(r"(?:[.!?。！？；;]\s*|\n+|,?\s*\b(?:but|however|whereas)\b\s*|但是|但|然而)", str(quote or "")) if part.strip()]
+    parts = [part.strip() for part in re.split(r"(?:[.!?。！？；;]\s*|\n+|,?\s*\b(?:but|however|whereas|while|although|though|because|since)\b\s*|但是|但|然而|因为|由于|尽管|虽然)", str(quote or "")) if part.strip()]
+    clauses: list[str] = []
+    for part in parts:
+        start = 0
+        for comma in re.finditer(r",\s+", part):
+            if FINITE_PREDICATE.search(part[comma.end():]):
+                clauses.append(part[start:comma.start()].strip())
+                start = comma.end()
+        if part[start:].strip():
+            clauses.append(part[start:].strip())
+    return clauses
 
 
 def _has_negation(text: str) -> bool:
     return bool(re.search(r"\b(?:never|no\s+longer|not|cannot|can\s+not|fails?\s+to|without)\b", text, re.I) or re.search(r"(?:不再|从未|未|没有|无法|不能|不(?!仅|但))", text))
+
+
+def _entity_position(text: str, label: str, start: int = 0, end: int | None = None, reverse: bool = False) -> int:
+    pattern = re.escape(label)
+    if label and re.match(r"[A-Za-z0-9_]", label[0]):
+        pattern = r"(?<![A-Za-z0-9_])" + pattern
+    if label and re.match(r"[A-Za-z0-9_]", label[-1]):
+        pattern += r"(?![A-Za-z0-9_])"
+    limit = len(text) if end is None else end
+    matches = list(re.finditer(pattern, text[start:limit]))
+    if not matches:
+        return -1
+    return start + (matches[-1] if reverse else matches[0]).start()
+
+
+def _reverse_agent_supported(text: str, verb: str, start: int, end: int, source_position: int) -> bool:
+    auxiliary = r"(?:is|was|were|are|be|been|being|gets?|got)"
+    if re.search(r"\b" + auxiliary + r"\b", verb):
+        has_auxiliary = True
+    else:
+        has_auxiliary = bool(re.search(r"\b" + auxiliary + r"\s+(?:[\w-]+\s+){0,2}$", text[:start]))
+    if not has_auxiliary:
+        return False
+    if re.search(r"\bby$", verb):
+        return True
+    by_agent = re.search(r"\bby\s+", text[end:source_position])
+    return by_agent is not None
 
 
 def _relation_order_supported(src_label: str, dst_label: str, label: str, quote: str, direction: str) -> bool:
@@ -74,6 +114,8 @@ def _relation_order_supported(src_label: str, dst_label: str, label: str, quote:
     src, dst = normalize_text(src_label), normalize_text(dst_label)
     if not verb or not src or not dst:
         return False
+    if direction == "both":
+        return _relation_order_supported(src_label, dst_label, label, quote, "forward") or _relation_order_supported(src_label, dst_label, label, quote, "reverse")
     all_verbs = [normalize_text(item) for values in ACTIONS.values() for item in values]
     for clause in _evidence_clauses(quote):
         text = normalize_text(clause)
@@ -86,22 +128,27 @@ def _relation_order_supported(src_label: str, dst_label: str, label: str, quote:
                 position = text.find(candidate, end)
                 if position >= 0:
                     next_verb = min(next_verb, position)
-            for boundary in re.finditer(r"\s+(?:and|then|and then|as well as)\s+|同时|并且|以及", text[end:]):
-                next_verb = min(next_verb, end + boundary.start())
-                break
-            if direction == "both":
-                if src in text and dst in text:
-                    return True
-                continue
+            boundaries = [end + item.start() for item in re.finditer(r"\s+(?:and|then|and then|as well as)\s+|同时|并且|以及", text[end:])]
+
+            def belongs_to_later_proposition(position: int) -> bool:
+                for boundary in boundaries:
+                    if boundary >= position:
+                        continue
+                    if next_verb <= len(text) and position < next_verb:
+                        return True
+                    if FINITE_PREDICATE.search(text[boundary:]):
+                        return True
+                return False
+
             if direction == "reverse":
-                target_position = text.rfind(dst, 0, start)
-                source_position = text.find(src, end)
-                if target_position >= 0 and end <= source_position <= next_verb:
+                target_position = _entity_position(text, dst, 0, start, reverse=True)
+                source_position = _entity_position(text, src, end)
+                if target_position >= 0 and end <= source_position <= next_verb and not belongs_to_later_proposition(source_position) and _reverse_agent_supported(text, verb, start, end, source_position):
                     return True
             else:
-                source_position = text.rfind(src, 0, start)
-                target_position = text.find(dst, end)
-                if source_position >= 0 and end <= target_position <= next_verb:
+                source_position = _entity_position(text, src, 0, start, reverse=True)
+                target_position = _entity_position(text, dst, end)
+                if source_position >= 0 and end <= target_position <= next_verb and not belongs_to_later_proposition(target_position):
                     return True
     return False
 
@@ -501,7 +548,7 @@ def normalize_graph(raw: dict[str, Any], bundle: dict[str, Any]) -> tuple[dict[s
             issues.append({"field": f"graph.edges[{index}].direction", "reason": "source quote does not support the declared subject/object direction or contains a negated relation; removed"})
             continue
         if semantic_direction == "reverse":
-            src, dst = dst, src
+            # src/dst are semantic agent/target throughout IR; reverse describes only source syntax.
             direction = "forward"
         elif semantic_direction == "both":
             direction = "both"
