@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Source-bound scientific figure intermediate representation",
+  "type": "object",
+  "required": ["kind"],
+  "properties": {
+    "kind": {"enum": ["concept", "chart", "pathway", "edit"]},
+    "title": {"type": "string"},
+    "width": {"type": "integer", "minimum": 480, "maximum": 3000},
+    "height": {"type": "integer", "minimum": 360, "maximum": 2400},
+    "canvas": {"$ref": "#/$defs/canvas"},
+    "language": {"type": "string"},
+    "font_family": {"type": "string"},
+    "extraction": {"type": "string", "description": "Provenance of scientific extraction, e.g. agent_reviewed or verb_patterns."},
+    "nodes": {"type": "array", "items": {"$ref": "#/$defs/node"}},
+    "edges": {"type": "array", "items": {"$ref": "#/$defs/edge"}},
+    "zones": {"type": "array", "items": {"$ref": "#/$defs/zone"}},
+    "series": {"type": "array", "items": {"$ref": "#/$defs/series"}},
+    "axes": {"type": "object", "additionalProperties": {"$ref": "#/$defs/axis"}},
+    "annotations": {"type": "array", "items": {"$ref": "#/$defs/annotation"}},
+    "source_svg": {"type": "string"},
+    "operations": {"type": "array", "items": {"$ref": "#/$defs/operation"}}
+  },
+  "additionalProperties": true,
+  "allOf": [
+    {"if": {"properties": {"kind": {"enum": ["concept", "pathway"]}}}, "then": {"required": ["nodes", "edges"]}},
+    {"if": {"properties": {"kind": {"const": "chart"}}}, "then": {"required": ["series"]}},
+    {"if": {"properties": {"kind": {"const": "edit"}}}, "then": {"required": ["source_svg", "operations"]}}
+  ],
+  "$defs": {
+    "canvas": {"type": "object", "properties": {"width": {"type": "integer", "minimum": 480, "maximum": 3000}, "height": {"type": "integer", "minimum": 360, "maximum": 2400}}, "additionalProperties": false},
+    "textEvidence": {"type": "object", "required": ["source", "page", "quote"], "properties": {"source": {"type": "string", "description": "Unique material ID; ambiguous aliases are rejected."}, "page": {"type": ["integer", "string"]}, "row": {"type": ["integer", "string"]}, "field": {"type": "string"}, "quote": {"type": "string", "minLength": 1}}, "additionalProperties": true},
+    "dataEvidence": {"type": "object", "required": ["table", "column", "x_column", "row"], "properties": {"table": {"type": "string", "description": "Unique parsed table ID."}, "column": {"type": "string", "description": "Exact source column containing y."}, "x_column": {"type": "string", "description": "Exact source column containing x."}, "row": {"type": ["integer", "string"]}, "error_column": {"type": "string"}, "n_column": {"type": "string"}, "page": {"type": ["integer", "string"]}, "quote": {"type": "string"}}, "additionalProperties": true},
+    "node": {"type": "object", "required": ["id", "label", "evidence"], "properties": {"id": {"type": "string"}, "label": {"type": "string", "minLength": 1}, "type": {"type": "string", "description": "entity, gene, protein, complex, cell, or compartment"}, "zone": {"type": "string"}, "zone_evidence": {"$ref": "#/$defs/textEvidence", "description": "Unnegated containment/location quote for this specific member; required when zone differs in evidence from the entity quote."}, "x": {"type": "number"}, "y": {"type": "number"}, "italic": {"type": "boolean"}, "evidence": {"$ref": "#/$defs/textEvidence"}}, "additionalProperties": true},
+    "edge": {"type": "object", "required": ["src", "dst", "kind", "evidence"], "properties": {"id": {"type": "string"}, "src": {"type": "string"}, "dst": {"type": "string"}, "kind": {"enum": ["activate", "inhibit", "bind", "modify", "transport", "contain", "sequence"]}, "direction": {"enum": ["forward", "reverse", "both"]}, "label": {"type": "string", "description": "Exact source verb or phrase in the same proposition as both endpoints; negated relations are rejected."}, "evidence": {"$ref": "#/$defs/textEvidence"}}, "additionalProperties": true},
+    "zone": {"type": "object", "required": ["id", "label", "evidence"], "properties": {"id": {"type": "string"}, "label": {"type": "string"}, "evidence": {"$ref": "#/$defs/textEvidence"}}, "additionalProperties": true},
+    "series": {"type": "object", "required": ["name", "rows", "evidence"], "properties": {"id": {"type": "string", "description": "Stable unique series ID; generated if omitted."}, "name": {"type": "string"}, "chart_type": {"enum": ["bar", "line", "scatter"]}, "color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"}, "error_label": {"type": "string", "description": "Source-supported meaning, e.g. SD or SEM; required with error values."}, "evidence": {"$ref": "#/$defs/textEvidence"}, "rows": {"type": "array", "items": {"$ref": "#/$defs/point"}}}, "additionalProperties": true},
+    "point": {"type": "object", "required": ["x", "y", "source"], "properties": {"id": {"type": "string", "description": "Stable XML-safe point ID, unique across all series."}, "x": {"type": ["string", "number"]}, "y": {"type": ["string", "number"]}, "err": {"type": ["string", "number"]}, "error_column": {"type": "string"}, "n": {"type": ["integer", "string"]}, "n_column": {"type": "string"}, "source": {"$ref": "#/$defs/dataEvidence"}}, "additionalProperties": true},
+    "axis": {"type": "object", "properties": {"label": {"type": "string", "description": "Non-generic axis label must exactly match the actual mapped source column."}, "unit": {"type": "string"}, "evidence": {"$ref": "#/$defs/textEvidence"}}, "additionalProperties": true},
+    "annotation": {"type": "object", "required": ["text", "targets", "evidence"], "properties": {"id": {"type": "string"}, "text": {"type": "string", "description": "Exact scientific text contained in the evidence quote."}, "targets": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Valid series IDs/names, point IDs or source categories. All targets must occur in the quote; significance requires at least two."}, "x": {"type": "number"}, "y": {"type": "number"}, "evidence": {"$ref": "#/$defs/textEvidence"}}, "additionalProperties": true},
+    "operation": {"type": "object", "required": ["op", "target"], "properties": {"op": {"enum": ["set_text", "set_attribute", "move", "delete"]}, "target": {"type": "string", "description": "Existing SVG element ID."}, "value": {"type": "string"}, "attribute": {"enum": ["fill", "stroke", "stroke-width", "opacity", "fill-opacity", "font-size", "font-family", "font-style", "class", "rx", "ry"]}, "layout_only": {"type": "boolean", "description": "Required true for move of an entire layout group; scientific geometry must instead be rebuilt from graph."}, "dx": {"type": "number"}, "dy": {"type": "number"}, "reason": {"type": "string"}, "evidence": {"$ref": "#/$defs/textEvidence"}}, "allOf": [{"if": {"properties": {"op": {"const": "set_text"}}}, "then": {"required": ["value", "evidence"]}}, {"if": {"properties": {"op": {"const": "set_attribute"}}}, "then": {"required": ["attribute", "value", "reason"]}}, {"if": {"properties": {"op": {"const": "move"}}}, "then": {"required": ["dx", "dy", "layout_only", "reason"]}}], "additionalProperties": true}
+  }
+}
