@@ -12,6 +12,25 @@ from typing import Any
 from .evidence import label_supported
 
 
+def _orthogonal_box_cross(first: tuple[float, float], second: tuple[float, float], box: dict[str, float], margin: float = 3.0) -> bool:
+    x1, y1 = first
+    x2, y2 = second
+    left, right = box['x'] - margin, box['x'] + box['w'] + margin
+    top, bottom = box['y'] - margin, box['y'] + box['h'] + margin
+    if abs(y1 - y2) < 0.02:
+        return top <= y1 <= bottom and max(left, min(x1, x2)) < max(right, max(x1, x2))
+    if abs(x1 - x2) < 0.02:
+        return left <= x1 <= right and max(top, min(y1, y2)) < min(bottom, max(y1, y2))
+    return False
+
+
+def _distance_to_box(point: tuple[float, float], box: dict[str, float]) -> float:
+    x, y = point
+    dx = max(box['x'] - x, 0.0, x - box['x'] - box['w'])
+    dy = max(box['y'] - y, 0.0, y - box['y'] - box['h'])
+    return math.hypot(dx, dy)
+
+
 def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
@@ -42,9 +61,11 @@ def verify_svg(out: str | Path, graph: dict[str, Any], render_info: dict[str, An
     duplicate_ids = sorted({value for value in id_values if id_values.count(value) > 1})
     checks.append({"check": "SVG element ids are unique", "result": "pass" if not duplicate_ids else "fail", "duplicates": duplicate_ids})
     expected_layers = {"layer-data-marks", "layer-axes", "layer-legend"} if graph.get("kind") == "chart" else {"layer-edges", "layer-nodes", "layer-labels"}
+    if graph.get("kind") != "edit" and graph.get("annotations"):
+        expected_layers.add("layer-annotations")
     if graph.get("kind") != "edit":
         checks.append({"check": "SVG required editable layers", "result": "pass" if expected_layers <= groups else "fail", "missing": sorted(expected_layers - groups)})
-    expected_text = len(graph.get("nodes", [])) + len(graph.get("edges", [])) + len(graph.get("series", []))
+    expected_text = len(graph.get("nodes", [])) + len(graph.get("edges", [])) + len(graph.get("series", [])) + len(graph.get("annotations", []))
     checks.extend([
         {"check": "editable SVG XML parses", "result": "pass"},
         {"check": "scientific labels remain SVG text not paths", "result": "pass" if len(texts) >= expected_text else "fail", "text_elements": len(texts), "minimum_expected": expected_text},
@@ -132,10 +153,99 @@ def verify_svg(out: str | Path, graph: dict[str, Any], render_info: dict[str, An
             {"check": "node boxes remain inside canvas", "result": "pass" if not outside else "fail", "outside": outside},
             {"check": "node boxes do not overlap", "result": "pass" if not overlaps else "fail", "overlaps": overlaps},
         ])
+    if render_info.get('edge_routes') or graph.get('kind') in ('concept', 'pathway') and graph.get('annotations'):
+        from .svg import xid
+        id_to_element = {element.attrib.get('id'): element for element in elements if element.attrib.get('id')}
+        node_boxes: dict[str, dict[str, float]] = {}
+        for element in elements:
+            if _local(element.tag) != 'g' or not element.attrib.get('id', '').startswith('node-'):
+                continue
+            rectangle = next((child for child in element.iter() if _local(child.tag) == 'rect'), None)
+            if rectangle is None:
+                continue
+            try:
+                node_boxes[element.attrib.get('data-entity-id', element.attrib['id'][5:])] = {'x': float(rectangle.attrib['x']), 'y': float(rectangle.attrib['y']), 'w': float(rectangle.attrib['width']), 'h': float(rectangle.attrib['height'])}
+            except (KeyError, ValueError, TypeError):
+                pass
+        actual_paths: dict[str, list[tuple[float, float]]] = {}
+        endpoint_errors = []
+        coordinate_errors = []
+        canvas_errors = []
+        crossing_errors = []
+        for group in elements:
+            if _local(group.tag) != 'g' or not group.attrib.get('id', '').startswith('relation-'):
+                continue
+            edge_path = next((child for child in group.iter() if _local(child.tag) == 'path' and child.attrib.get('id', '').startswith('edge-')), None)
+            if edge_path is None:
+                continue
+            tokens = re.findall(r'([ML])\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+))', edge_path.attrib.get('d', ''))
+            points = [(float(token[1]), float(token[2])) for token in tokens]
+            actual_paths[group.attrib['id'][9:]] = points
+        for route in render_info.get('edge_routes') or []:
+            edge_id, src_id, dst_id = xid(route['id']), xid(route['src']), xid(route['dst'])
+            points = actual_paths.get(edge_id, [])
+            recorded = [(float(x), float(y)) for x, y in route['points']]
+            if len(points) != len(recorded) or any(abs(observed[0] - expected[0]) > 0.02 or abs(observed[1] - expected[1]) > 0.02 for observed, expected in zip(points, recorded)):
+                coordinate_errors.append(route['id'])
+            relation = next((element for element in elements if element.attrib.get('id') == f'relation-{edge_id}'), None)
+            if relation is None or relation.attrib.get('data-src') != src_id or relation.attrib.get('data-dst') != dst_id:
+                endpoint_errors.append(route['id'])
+            if not points or src_id not in node_boxes or dst_id not in node_boxes or _distance_to_box(points[0], node_boxes[src_id]) > 16 or _distance_to_box(points[-1], node_boxes[dst_id]) > 16:
+                endpoint_errors.append(route['id'])
+            if any(x < -0.5 or y < -0.5 or x > width + 0.5 or y > height + 0.5 for x, y in points):
+                canvas_errors.append(route['id'])
+            for index in range(max(0, len(points) - 1)):
+                for node_id, box in node_boxes.items():
+                    if node_id not in (src_id, dst_id) and _orthogonal_box_cross(points[index], points[index + 1], box):
+                        crossing_errors.append([route['id'], node_id])
+        checks.append({'check': 'actual SVG edge coordinates and semantic endpoints match', 'result': 'pass' if not coordinate_errors and not endpoint_errors and not canvas_errors else 'fail', 'coordinate_errors': coordinate_errors, 'endpoint_errors': sorted(set(endpoint_errors)), 'outside_canvas': canvas_errors})
+        checks.append({'check': 'actual SVG edges avoid non-endpoint node boxes', 'result': 'pass' if not crossing_errors else 'fail', 'crossings': crossing_errors})
+        actual_label_boxes: dict[str, dict[str, float]] = {}
+        label_errors = []
+        for route in render_info.get('edge_routes') or []:
+            expected_box = route.get('label_box')
+            element = id_to_element.get('relation-label-bg-' + xid(route['id']))
+            if expected_box is None or element is None:
+                if expected_box is not None:
+                    label_errors.append(route['id'])
+                continue
+            try:
+                actual_box = {name: float(element.attrib[attribute]) for name, attribute in [('x', 'x'), ('y', 'y'), ('w', 'width'), ('h', 'height')]}
+            except (KeyError, ValueError, TypeError):
+                label_errors.append(route['id'])
+                continue
+            actual_label_boxes[route['id']] = actual_box
+            if any(abs(actual_box[name] - float(expected_box[name])) > 0.02 for name in ('x', 'y', 'w', 'h')):
+                label_errors.append(route['id'])
+            if any(min(actual_box['x'] + actual_box['w'], node['x'] + node['w']) - max(actual_box['x'], node['x']) > 0.2 and min(actual_box['y'] + actual_box['h'], node['y'] + node['h']) - max(actual_box['y'], node['y']) > 0.2 for node in node_boxes.values()):
+                label_errors.append(route['id'])
+        for index, (edge_id, box) in enumerate(actual_label_boxes.items()):
+            if any(min(box['x'] + box['w'], other['x'] + other['w']) - max(box['x'], other['x']) > 0.2 and min(box['y'] + box['h'], other['y'] + other['h']) - max(box['y'], other['y']) > 0.2 for other in list(actual_label_boxes.values())[index + 1:]):
+                label_errors.append(edge_id)
+        if render_info.get('edge_routes'):
+            checks.append({'check': 'actual SVG edge labels avoid nodes and other labels', 'result': 'pass' if not label_errors else 'fail', 'errors': sorted(set(label_errors))})
+        if graph.get('kind') in ('concept', 'pathway') and graph.get('annotations'):
+            missing_annotations = [annotation['id'] for annotation in graph['annotations'] if id_to_element.get('annotation-' + xid(annotation['id'])) is None or id_to_element.get('annotation-text-' + xid(annotation['id'])) is None]
+            annotation_errors = []
+            for annotation in render_info.get('annotations') or []:
+                box = annotation.get('box')
+                if not box:
+                    continue
+                if box['x'] < 0 or box['y'] < 0 or box['x'] + box['w'] > width or box['y'] + box['h'] > height:
+                    annotation_errors.append(annotation['id'])
+                if any(min(box['x'] + box['w'], node['x'] + node['w']) - max(box['x'], node['x']) > 0.2 and min(box['y'] + box['h'], node['y'] + node['h']) - max(box['y'], node['y']) > 0.2 for node in node_boxes.values()):
+                    annotation_errors.append(annotation['id'])
+            checks.append({'check': 'accepted concept/pathway annotations are rendered without node overlap', 'result': 'pass' if not missing_annotations and not annotation_errors else 'fail', 'missing': missing_annotations, 'geometry_errors': sorted(set(annotation_errors))})
     overflow = []
     for box in boxes:
+        from .svg import xid
+        label_element = next((element for element in texts if element.attrib.get('id') == 'label-' + xid(box['id'])), None)
+        try:
+            font_size = float(label_element.attrib['font-size'].removesuffix('px')) if label_element is not None else 20.0
+        except (ValueError, TypeError):
+            font_size = 20.0
         for line in box.get("lines", []):
-            if fonts.measure(line, 20) > box["w"] - 12:
+            if fonts.measure(line, font_size) > box["w"] - 12:
                 overflow.append(box["id"])
     if boxes:
         checks.append({"check": "node label text fits measured boxes", "result": "pass" if not overflow else "fail", "overflow": sorted(set(overflow))})

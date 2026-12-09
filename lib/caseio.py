@@ -35,6 +35,8 @@ def contract_fields(contract: Any) -> list[str]:
     if isinstance(contract, dict):
         if isinstance(contract.get("fields"), dict):
             return list(contract["fields"])
+        if isinstance(contract.get("fields"), list):
+            return [str(item.get("name")) if isinstance(item, dict) and item.get("name") else str(item) for item in contract["fields"] if isinstance(item, (str, dict))]
         if isinstance(contract.get("required"), list) and not contract.get("properties"):
             return [str(x) for x in contract["required"]]
         if isinstance(contract.get("properties"), dict):
@@ -265,10 +267,7 @@ def load_case(case_path: str | Path) -> dict[str, Any]:
                 if table:
                     text = json.dumps(sequence, ensure_ascii=False, separators=(",", ":"))
                     add_text(text, hint, f"{hint}.json", origin="inline-table")
-                    table["id"] = sources[-1]["id"]
-                    table["table"] = sources[-1]["id"]
-                    tables.append(table)
-                    sources[-1]["kind"] = "table"
+                    # add_text parses and registers this same JSON row array exactly once.
                     return
             for item in sequence:
                 collect(item, hint)

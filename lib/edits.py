@@ -45,6 +45,23 @@ def _resolve_path(raw_path: str, case_dir: str) -> Path | None:
     return next((candidate.resolve() for candidate in candidates if candidate.is_file()), None)
 
 
+def _svg_canvas_dimensions(root: ET.Element) -> tuple[float, float]:
+    dimensions = {}
+    for key in ("width", "height"):
+        match = re.fullmatch(r"\s*([+]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:px)?\s*", root.attrib.get(key, ""), re.I)
+        if match and float(match.group(1)) > 0:
+            dimensions[key] = float(match.group(1))
+    if len(dimensions) == 2:
+        return dimensions["width"], dimensions["height"]
+    view_box = root.attrib.get("viewBox", "")
+    numbers = re.findall(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", view_box)
+    if len(numbers) == 4 and float(numbers[2]) > 0 and float(numbers[3]) > 0:
+        return float(numbers[2]), float(numbers[3])
+    if view_box.strip():
+        raise ValueError("invalid SVG viewBox: cannot establish a reliable source aspect ratio")
+    return dimensions.get("width", 1200.0), dimensions.get("height", 800.0)
+
+
 def apply_source_edit(graph: dict[str, Any], bundle: dict[str, Any], out: str | Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, str]], list[str]]:
     output = Path(out)
     operations = graph.get("operations") or []
@@ -130,7 +147,7 @@ def apply_source_edit(graph: dict[str, Any], bundle: dict[str, Any], out: str | 
                 if parent is None:
                     raise ValueError("cannot delete SVG root")
                 parent.remove(target)
-                deleted_ids.add(target_id)
+                deleted_ids.update(element.attrib["id"] for element in target.iter() if element.attrib.get("id"))
                 changes.append({"file": "figure.svg", "operation": "delete", "target": target_id, "before": old, "after": None, "reason": reason})
             else:
                 issues.append({"field": f"graph.operations[{index}].op", "reason": f"unsupported edit operation {op!r}; skipped"})
@@ -156,5 +173,6 @@ def apply_source_edit(graph: dict[str, Any], bundle: dict[str, Any], out: str | 
     (output / "figure.svg").write_text(content, encoding="utf-8", newline="\n")
     before_hash = hashlib.sha256(original_bytes).hexdigest()
     after_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
-    info = {"width": int(float(re.search(r"[\d.]+", root.attrib.get("width", "1200")).group())) if root.attrib.get("width") else 1200, "height": int(float(re.search(r"[\d.]+", root.attrib.get("height", "800")).group())) if root.attrib.get("height") else 800, "layout": [], "data_map": [], "warnings": [], "renderer": "source_preserving_svg_edit", "source_edit": {"path": str(source_path), "sha256_before": before_hash, "sha256_after": after_hash, "ids_before": len(before_ids), "ids_after": len(after_ids), "text_elements_after": remaining_text}}
+    canvas_width, canvas_height = _svg_canvas_dimensions(root)
+    info = {"width": canvas_width, "height": canvas_height, "layout": [], "data_map": [], "warnings": [], "renderer": "source_preserving_svg_edit", "source_edit": {"path": str(source_path), "sha256_before": before_hash, "sha256_after": after_hash, "ids_before": len(before_ids), "ids_after": len(after_ids), "text_elements_after": remaining_text}}
     return info, changes, evidence_rows, checks, issues, uncertainty

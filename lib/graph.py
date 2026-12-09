@@ -48,10 +48,22 @@ def canonical_kind(value: Any) -> str | None:
             normalized_verb = normalize_text(verb)
             if phrase == normalized_verb or phrase.startswith(normalized_verb + " "):
                 return action
-    passive = re.search(r"\b(activated|stimulated|upregulated|promoted|enhanced|induced|downregulated|inhibited|suppressed|repressed|blocked|bound|interacted|associated|complexed|dephosphorylated|phosphorylated|ubiquitinated|acetylated|methylated|transported|translocated|exported|imported|contained|included|comprised)\b", phrase)
+    passive_words = list(PASSIVE_KINDS)
+    passive = re.search(r"\b(" + "|".join(passive_words) + r")\b", phrase)
     if passive:
-        return {"activated": "activate", "stimulated": "activate", "upregulated": "activate", "promoted": "activate", "enhanced": "activate", "induced": "activate", "downregulated": "inhibit", "inhibited": "inhibit", "suppressed": "inhibit", "repressed": "inhibit", "blocked": "inhibit", "bound": "bind", "interacted": "bind", "associated": "bind", "complexed": "bind", "dephosphorylated": "modify", "phosphorylated": "modify", "ubiquitinated": "modify", "acetylated": "modify", "methylated": "modify", "transported": "transport", "translocated": "transport", "exported": "transport", "imported": "transport", "contained": "contain", "included": "contain", "comprised": "contain"}[passive.group(1)]
+        return PASSIVE_KINDS[passive.group(1)]
     return None
+
+
+PASSIVE_KINDS = {
+    **dict.fromkeys(("activated", "stimulated", "upregulated", "promoted", "enhanced", "induced"), "activate"),
+    **dict.fromkeys(("downregulated", "inhibited", "suppressed", "repressed", "blocked"), "inhibit"),
+    **dict.fromkeys(("bound", "interacted", "associated", "complexed"), "bind"),
+    **dict.fromkeys(("dephosphorylated", "phosphorylated", "ubiquitinated", "acetylated", "methylated"), "modify"),
+    **dict.fromkeys(("transported", "translocated", "exported", "imported"), "transport"),
+    **dict.fromkeys(("contained", "included", "comprised"), "contain"),
+}
+NOMINAL_KINDS = {"activation": "activate", "upregulation": "activate", "promotion": "activate", "inhibition": "inhibit", "downregulation": "inhibit", "suppression": "inhibit", "repression": "inhibit", "binding": "bind", "interaction": "bind", "phosphorylation": "modify", "dephosphorylation": "modify", "ubiquitination": "modify", "acetylation": "modify", "methylation": "modify", "translocation": "transport"}
 
 
 def _negated_before(text: str) -> bool:
@@ -64,13 +76,54 @@ def _negated_before(text: str) -> bool:
 FINITE_PREDICATE = re.compile(r"\b(?:is|are|was|were|be|been|being|has|have|had|does?|did|can|could|will|would|may|might|must|shall|should|regulates?|modulates?|controls?|mediates?|signals?|responds?|expresses?|localizes?|accumulates?|changes?|increases?|decreases?|reduces?|remains?|observed|measured|reported|showed|shows?|demonstrates?)\b|(?:位于|存在|表达|观察|测定|显示|表明|调节|介导|响应)", re.I)
 
 
+def _predicate_matches(text: str) -> list[tuple[int, int]]:
+    forms = set(PASSIVE_KINDS)
+    for kind, verbs in globals().get("ACTIONS", {}).items():
+        for verb in verbs:
+            normalized = normalize_text(verb)
+            if not normalized or " " not in normalized and not normalized.isascii():
+                continue
+            forms.add(normalized)
+            last = normalized.rsplit(" ", 1)[-1]
+            if last.isascii():
+                if last.endswith("sses"):
+                    base = last[:-2]
+                elif last.endswith(("ates", "ites", "utes", "izes", "ises", "oses", "es")):
+                    base = last[:-1]
+                elif last.endswith("ies"):
+                    base = last[:-3] + "y"
+                else:
+                    base = last[:-1] if last.endswith("s") else last
+                forms.add(normalized.rsplit(" ", 1)[0] + " " + base if " " in normalized else base)
+    for alias in KIND_ALIASES:
+        normalized = normalize_text(alias)
+        if normalized and not re.search(r"(?:ation|tion|sion|ment|ing|ence)$", normalized):
+            forms.add(normalized)
+    forms.update({"activate", "inhibit", "stimulate", "enhance", "induce", "bind", "transport", "contain", "modify", "phosphorylate", "dephosphorylate", "upregulate", "downregulate"})
+    pattern = re.compile(r"(?<![a-z])(?:" + "|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True) if form) + r")(?![a-z])")
+    positions = [(match.start(), match.end()) for match in pattern.finditer(text)]
+    positions.extend((match.start(), match.end()) for match in FINITE_PREDICATE.finditer(text))
+    return sorted(set(positions))
+
+
+def _starts_independent_clause(text: str) -> bool:
+    for start, _ in _predicate_matches(text):
+        subject = text[:start].strip()
+        if not subject:
+            continue
+        if "," in subject and not re.match(r"\s*(?:and|then|but|while|whereas)\b", text):
+            continue
+        return True
+    return False
+
+
 def _evidence_clauses(quote: str) -> list[str]:
     parts = [part.strip() for part in re.split(r"(?:[.!?。！？；;]\s*|\n+|,?\s*\b(?:but|however|whereas|while|although|though|because|since)\b\s*|但是|但|然而|因为|由于|尽管|虽然)", str(quote or "")) if part.strip()]
     clauses: list[str] = []
     for part in parts:
         start = 0
         for comma in re.finditer(r",\s+", part):
-            if FINITE_PREDICATE.search(part[comma.end():]):
+            if _starts_independent_clause(part[comma.end():]):
                 clauses.append(part[start:comma.start()].strip())
                 start = comma.end()
         if part[start:].strip():
@@ -95,6 +148,49 @@ def _entity_position(text: str, label: str, start: int = 0, end: int | None = No
     return start + (matches[-1] if reverse else matches[0]).start()
 
 
+def _entity_regex(label: str) -> str:
+    pattern = re.escape(label)
+    if label and re.match(r"[A-Za-z0-9_]", label[0]):
+        pattern = r"(?<![A-Za-z0-9_])" + pattern
+    if label and re.match(r"[A-Za-z0-9_]", label[-1]):
+        pattern += r"(?![A-Za-z0-9_])"
+    return pattern
+
+
+def _source_in_preceding_passive(text: str, src_label: str, active_start: int) -> bool:
+    preceding = text[:active_start]
+    passive = r"(?:" + "|".join(PASSIVE_KINDS) + r")\s+(?:[\w+./-]+\s+){0,2}by\s+"
+    return bool(re.search(passive + _entity_regex(src_label) + r"\s*,?\s*(?:(?:and|then)\s+)?(?:[\w-]+ly\s+)?$", preceding))
+
+
+def _nominal_reverse_details(text: str, verb: str, start: int, end: int, src_label: str, dst_label: str, source_position: int) -> tuple[bool, int]:
+    if verb not in NOMINAL_KINDS or canonical_kind(verb) != NOMINAL_KINDS[verb] or source_position < end:
+        return False, -1
+    prefix = text[:start]
+    if _negated_before(prefix) or re.search(r"\b(?:loss|lack|absence|reduction|decrease)\s+of\s+$|\b(?:decreased|reduced|diminished|lost)\s+$", prefix):
+        return False, -1
+    segment = text[end:]
+    opening = re.match(r"\s+of\s+(?:the\s+)?", segment)
+    if not opening:
+        return False, -1
+    remainder = segment[opening.end():]
+    divided = re.match(r"(?P<targets>.+?)\s+by\s+(?P<agents>.+?)\s*$", remainder)
+    if not divided:
+        return False, -1
+
+    def component_matches(region: str, wanted: str) -> bool:
+        for component in re.split(r"\s+(?:and|or)\s+|,\s*", region):
+            component = re.sub(r"^the\s+", "", component.strip())
+            if normalize_text(component) == wanted:
+                return True
+        return False
+
+    if not component_matches(divided.group("targets"), dst_label) or not component_matches(divided.group("agents"), src_label):
+        return False, -1
+    target_position = _entity_position(text, dst_label, end, source_position)
+    return True, target_position
+
+
 def _reverse_agent_supported(text: str, verb: str, start: int, end: int, source_position: int) -> bool:
     auxiliary = r"(?:is|was|were|are|be|been|being|gets?|got)"
     if re.search(r"\b" + auxiliary + r"\b", verb):
@@ -116,36 +212,33 @@ def _relation_order_supported(src_label: str, dst_label: str, label: str, quote:
         return False
     if direction == "both":
         return _relation_order_supported(src_label, dst_label, label, quote, "forward") or _relation_order_supported(src_label, dst_label, label, quote, "reverse")
-    all_verbs = [normalize_text(item) for values in ACTIONS.values() for item in values]
     for clause in _evidence_clauses(quote):
         text = normalize_text(clause)
+        predicate_positions = _predicate_matches(text)
         for match in re.finditer(re.escape(verb), text):
             start, end = match.span()
             if _negated_before(text[:start]):
                 continue
-            next_verb = len(text) + 1
-            for candidate in all_verbs:
-                position = text.find(candidate, end)
-                if position >= 0:
-                    next_verb = min(next_verb, position)
+            later_predicates = [position for position, _ in predicate_positions if position >= end]
+            next_verb = min(later_predicates) if later_predicates else len(text) + 1
             boundaries = [end + item.start() for item in re.finditer(r"\s+(?:and|then|and then|as well as)\s+|同时|并且|以及", text[end:])]
+            subject_boundary = max((boundary for boundary in boundaries if boundary < next_verb), default=-1)
 
             def belongs_to_later_proposition(position: int) -> bool:
-                for boundary in boundaries:
-                    if boundary >= position:
-                        continue
-                    if next_verb <= len(text) and position < next_verb:
-                        return True
-                    if FINITE_PREDICATE.search(text[boundary:]):
-                        return True
-                return False
+                later_subject = text[subject_boundary:next_verb] if subject_boundary >= 0 else ""
+                relative_auxiliary = re.search(r"\b(?:which|who|that)\s*$", later_subject) and re.match(r"(?:is|are|was|were|be|been|being)\b", text[next_verb:])
+                return next_verb <= len(text) and subject_boundary < position < next_verb and subject_boundary >= 0 and not relative_auxiliary
 
+            source_position = _entity_position(text, src, end)
             if direction == "reverse":
-                target_position = _entity_position(text, dst, 0, start, reverse=True)
-                source_position = _entity_position(text, src, end)
-                if target_position >= 0 and end <= source_position <= next_verb and not belongs_to_later_proposition(source_position) and _reverse_agent_supported(text, verb, start, end, source_position):
+                nominal, nominal_target = _nominal_reverse_details(text, verb, start, end, src, dst, source_position)
+                target_position = nominal_target if nominal else _entity_position(text, dst, 0, start, reverse=True)
+                passive_ok = nominal or _reverse_agent_supported(text, verb, start, end, source_position)
+                if target_position >= 0 and end <= source_position <= next_verb and not belongs_to_later_proposition(source_position) and passive_ok:
                     return True
             else:
+                if _source_in_preceding_passive(text, src, start):
+                    continue
                 source_position = _entity_position(text, src, 0, start, reverse=True)
                 target_position = _entity_position(text, dst, end)
                 if source_position >= 0 and end <= target_position <= next_verb and not belongs_to_later_proposition(target_position):
@@ -578,6 +671,9 @@ def normalize_graph(raw: dict[str, Any], bundle: dict[str, Any]) -> tuple[dict[s
         evidence_rows.extend(series_evidence)
 
     target_lookup: dict[str, list[str]] = {}
+    for retained_node in graph["nodes"]:
+        target_lookup.setdefault(normalize_text(retained_node["id"]), []).append(retained_node["label"])
+        target_lookup.setdefault(normalize_text(retained_node["label"]), []).append(retained_node["label"])
     for retained_series in graph["series"]:
         target_lookup.setdefault(normalize_text(retained_series["id"]), []).append(retained_series["name"])
         target_lookup.setdefault(normalize_text(retained_series["name"]), []).append(retained_series["name"])
@@ -600,7 +696,11 @@ def normalize_graph(raw: dict[str, Any], bundle: dict[str, Any]) -> tuple[dict[s
             issues.append({"field": f"graph.annotations[{index}]", "reason": "annotation requires exact text evidence plus source-mentioned valid targets; significance needs at least two targets; removed"})
             continue
         annotation_id = safe_unique_id(item.get("id") or f"a{index}", "a", used_annotation_ids)
-        graph["annotations"].append({"id": annotation_id, "text": str(item["text"]), "targets": targets, "x": item.get("x"), "y": item.get("y"), "evidence": ev})
+        annotation = {"id": annotation_id, "text": str(item["text"]), "targets": targets, "evidence": ev}
+        for coordinate in ("x", "y"):
+            if item.get(coordinate) is not None:
+                annotation[coordinate] = item[coordinate]
+        graph["annotations"].append(annotation)
         evidence_rows.append(make_evidence(f"annotation {item['text']} for {','.join(targets)}", ev, "annotation", annotation_id))
 
     if kind == "chart":
@@ -685,10 +785,12 @@ def auto_concept(bundle: dict[str, Any], pathway: bool = False) -> dict[str, Any
                 for match in pattern.finditer(clause):
                     if _negated_before(clause[:match.start("verb")]):
                         continue
-                    src = _clean_entity(match.group("src"))
+                    raw_subject = _clean_entity(match.group("src"))
+                    src = raw_subject
                     dst = _clean_entity(match.group("dst"))
                     verb = match.group("verb")
-                    if not src or not dst or normalize_text(src) == normalize_text(dst):
+                    unsafe_subject = bool(re.search(r"\bby\b|\b(?:is|are|was|were|be|been|being)\b|\b(?:" + "|".join(PASSIVE_KINDS) + r")\b", raw_subject, re.I) or re.search(r"(?:\band\b|\bor\b|,)\s*$", raw_subject, re.I))
+                    if not src or not dst or normalize_text(src) == normalize_text(dst) or unsafe_subject:
                         continue
                     # Keep only a short source-supported clause as the evidence quote.
                     evidence = {"source": segment["source"], "page": segment.get("page", 1), "quote": clause.strip()}

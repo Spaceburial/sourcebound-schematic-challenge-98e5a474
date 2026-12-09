@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import heapq
 import json
 import math
 import re
@@ -9,6 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from .evidence import normalize_text
 from .fonts import FontManager
 
 
@@ -58,28 +60,43 @@ def add_title(parts: list[str], graph: dict[str, Any], font: FontManager, size: 
 
 def _ranks(graph: dict[str, Any]) -> tuple[dict[str, int], list[list[str]]]:
     ids = [node["id"] for node in graph["nodes"]]
+    forward = [edge for edge in graph["edges"] if edge["direction"] != "both"]
+    outgoing: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for edge in forward:
+        outgoing[edge["src"]].append(edge)
+    colors = {node_id: 0 for node_id in ids}
+    back_edges: set[str] = set()
+
+    def visit(node_id: str) -> None:
+        colors[node_id] = 1
+        for edge in outgoing[node_id]:
+            dst = edge["dst"]
+            if colors.get(dst) == 1:
+                back_edges.add(edge["id"])
+            elif colors.get(dst) == 0:
+                visit(dst)
+        colors[node_id] = 2
+
+    for node_id in ids:
+        if colors[node_id] == 0:
+            visit(node_id)
     adjacency: dict[str, list[str]] = defaultdict(list)
     indegree = {node_id: 0 for node_id in ids}
-    for edge in graph["edges"]:
-        if edge["direction"] == "both":
+    for edge in forward:
+        if edge["id"] in back_edges:
             continue
         adjacency[edge["src"]].append(edge["dst"])
         indegree[edge["dst"]] += 1
     rank = {node_id: 0 for node_id in ids}
     queue = [node_id for node_id in ids if indegree[node_id] == 0]
-    visited = set()
     while queue:
         src = queue.pop(0)
-        visited.add(src)
         for dst in adjacency[src]:
             rank[dst] = max(rank[dst], rank[src] + 1)
             indegree[dst] -= 1
             if indegree[dst] == 0:
                 queue.append(dst)
-    for node_id in ids:
-        if node_id not in visited:
-            predecessors = [edge["src"] for edge in graph["edges"] if edge["dst"] == node_id and edge["src"] in rank]
-            rank[node_id] = min([rank[p] for p in predecessors] or [0])
+    graph.setdefault("metadata", {})["layout_back_edges"] = sorted(back_edges)
     groups: dict[int, list[str]] = defaultdict(list)
     for node_id in ids:
         groups[rank[node_id]].append(node_id)
@@ -99,6 +116,126 @@ def _ranks(graph: dict[str, Any]) -> tuple[dict[str, int], list[list[str]]]:
             ordered[level].sort(key=lambda node_id: (reverse_barycenter(node_id), positions[node_id]))
             positions.update({node_id: index for index, node_id in enumerate(ordered[level])})
     return rank, ordered
+
+
+def _compact_group(ids: list[str], layouts: dict[str, dict[str, Any]], x0: float, x1: float, y0: float, y1: float) -> bool:
+    if not ids or any(layouts[node_id].get("manual_position") for node_id in ids):
+        return False
+    for columns in range(1, len(ids) + 1):
+        rows = [ids[index:index + columns] for index in range(0, len(ids), columns)]
+        column_widths = [max(layouts[row[column]]['w'] for row in rows if column < len(row)) for column in range(columns)]
+        row_heights = [max(layouts[node_id]['h'] for node_id in row) for row in rows]
+        total_width = sum(column_widths) + 24 * (columns - 1)
+        total_height = sum(row_heights) + 16 * (len(rows) - 1)
+        if total_width > x1 - x0 or total_height > y1 - y0:
+            continue
+        origin_x, origin_y = (x0 + x1 - total_width) / 2, (y0 + y1 - total_height) / 2
+        for row_index, row in enumerate(rows):
+            for column, node_id in enumerate(row):
+                box = layouts[node_id]
+                left = origin_x + sum(column_widths[:column]) + 24 * column + (column_widths[column] - box['w']) / 2
+                top = origin_y + sum(row_heights[:row_index]) + 16 * row_index + (row_heights[row_index] - box['h']) / 2
+                box.update({"x": left, "y": top, "cx": left + box['w'] / 2, "cy": top + box['h'] / 2})
+        return True
+    return False
+
+
+def _rectangles_overlap(first: dict[str, Any], second: dict[str, Any], margin: float = 0.0) -> bool:
+    return min(first['x'] + first['w'], second['x'] + second['w']) - max(first['x'], second['x']) > margin and min(first['y'] + first['h'], second['y'] + second['h']) - max(first['y'], second['y']) > margin
+
+
+def _segment_intersects_box(first: tuple[float, float], second: tuple[float, float], box: dict[str, Any], margin: float = 4.0) -> bool:
+    x1, y1 = first
+    x2, y2 = second
+    left, right = box['x'] - margin, box['x'] + box['w'] + margin
+    top, bottom = box['y'] - margin, box['y'] + box['h'] + margin
+    if abs(y1 - y2) < 0.01:
+        return top <= y1 <= bottom and max(left, min(x1, x2)) < max(right, max(x1, x2)) if left < right else False
+    if abs(x1 - x2) < 0.01:
+        return left <= x1 <= right and max(top, min(y1, y2)) < min(bottom, max(y1, y2))
+    return False
+
+
+def _grid_route(start: tuple[float, float], end: tuple[float, float], obstacles: list[dict[str, Any]], width: float, height: float, via: tuple[float, float] | None = None) -> list[tuple[float, float]] | None:
+    """Bounded Dijkstra routing on orthogonal free-space coordinate lines."""
+    def leg(origin: tuple[float, float], goal: tuple[float, float]) -> list[tuple[float, float]] | None:
+        if origin == goal:
+            return [origin]
+        x_min, x_max = max(0, min(20, origin[0], goal[0])), min(width, max(width - 20, origin[0], goal[0]))
+        y_min, y_max = max(0, min(28, origin[1], goal[1])), min(height, max(height - 24, origin[1], goal[1]))
+        xs = sorted({number for value in (origin[0], goal[0]) for number in [value]} | {candidate for box in obstacles for candidate in (box['x'] - 16, box['x'] + box['w'] + 16) if x_min <= candidate <= x_max})
+        ys = sorted({number for value in (origin[1], goal[1]) for number in [value]} | {candidate for box in obstacles for candidate in (box['y'] - 18, box['y'] + box['h'] + 18) if y_min <= candidate <= y_max})
+        if origin[0] not in xs or origin[1] not in ys or goal[0] not in xs or goal[1] not in ys:
+            return None
+        first = (origin[0], origin[1], None)
+        queue = [(0.0, 0.0, origin[1], origin[0], first)]
+        best = {first: 0.0}
+        previous: dict[tuple[float, float, str | None], tuple[float, float, str | None]] = {}
+        while queue:
+            priority, _, _, _, state = heapq.heappop(queue)
+            if best.get(state, math.inf) < priority:
+                continue
+            x, y, last_direction = state
+            if (x, y) == goal:
+                route = [(x, y)]
+                current = state
+                while current != first:
+                    current = previous[current]
+                    route.append((current[0], current[1]))
+                route.reverse()
+                return route
+            for direction, candidates in (('h', [(other, y) for other in xs]), ('v', [(x, other) for other in ys])):
+                for nx, ny in candidates:
+                    if abs(nx - x) + abs(ny - y) < 0.01 or abs(nx - x) > 0.01 and abs(ny - y) > 0.01:
+                        continue
+                    if nx < x_min or nx > x_max or ny < y_min or ny > y_max or any(_segment_intersects_box((x, y), (nx, ny), box) for box in obstacles):
+                        continue
+                    turn = 18.0 if last_direction is not None and last_direction != direction else 0.0
+                    cost = priority + abs(nx - x) + abs(ny - y) + turn
+                    target = (nx, ny, direction)
+                    if cost < best.get(target, math.inf) - 0.001:
+                        best[target] = cost
+                        previous[target] = state
+                        heapq.heappush(queue, (cost, 0.0 if not turn else 1.0, ny, nx, target))
+        return None
+
+    if via is None:
+        return leg(start, end)
+    first = leg(start, via)
+    second = leg(via, end)
+    if not first or not second:
+        return None
+    return first + second[1:]
+
+
+def _detour_route(points: list[tuple[float, float]], edge_id: str, src_id: str, dst_id: str, layouts: dict[str, dict[str, Any]], used_channels: list[float], top: float, bottom: float, canvas: tuple[float, float] | None = None) -> tuple[list[tuple[float, float]], float | None]:
+    crossings = any(_segment_intersects_box(points[index], points[index + 1], box) for index in range(len(points) - 1) for node_id, box in layouts.items() if node_id not in (src_id, dst_id))
+    if not crossings:
+        return points, None
+    sx, sy = points[0]
+    ex, ey = points[-1]
+    left, right = min(sx, ex), max(sx, ex)
+    obstacles = [box for box in layouts.values() if box['x'] < right + 8 and box['x'] + box['w'] > left - 8]
+    candidates = [channel for box in obstacles for channel in (box['y'] - 19, box['y'] + box['h'] + 19)]
+    candidates.extend([top + 4, bottom - 4])
+    candidates = sorted(set(candidates), key=lambda channel: (abs(channel - (sy + ey) / 2), channel))
+    for y in candidates:
+        if not top <= y <= bottom or any(abs(y - old) < 18 for old in used_channels):
+            continue
+        probe = [(sx, y), (ex, y)]
+        if any(_segment_intersects_box(probe[0], probe[1], box) for node_id, box in layouts.items() if node_id not in (src_id, dst_id)):
+            continue
+        route = [(sx, sy), (sx, y), (ex, y), (ex, ey)]
+        if any(_segment_intersects_box(route[index], route[index + 1], box) for index in range(len(route) - 1) for node_id, box in layouts.items() if node_id not in (src_id, dst_id)):
+            continue
+        used_channels.append(y)
+        return route, y
+    if canvas:
+        route = _grid_route(points[0], points[-1], [box for node_id, box in layouts.items() if node_id not in (src_id, dst_id)], canvas[0], canvas[1])
+        if route:
+            corridors = [(abs(first[1] - (points[0][1] + points[-1][1]) / 2), first[1]) for first, second in zip(route, route[1:]) if abs(first[1] - second[1]) < 0.01]
+            return route, min(corridors)[1] if corridors else None
+    return points, None
 
 
 ZONE_ALIASES = [("extracellular", "胞外", "outside"), ("membrane", "膜", "plasma membrane"), ("cytoplasm", "cytosol", "intracellular", "胞内", "细胞质"), ("nucleus", "nuclear", "核内", "细胞核")]
@@ -212,7 +349,7 @@ def render_schematic(graph: dict[str, Any], out: Path, font: FontManager, templa
             if node.get("y") is not None:
                 raw_y = float(node["y"])
                 cy = raw_y * height if 0 <= raw_y <= 1 else raw_y
-            layouts[node_id] = {"x": cx - box_width / 2, "y": cy - box_height / 2, "w": box_width, "h": box_height, "cx": cx, "cy": cy, "rank": ranks[node_id], "lines": lines}
+            layouts[node_id] = {"x": cx - box_width / 2, "y": cy - box_height / 2, "w": box_width, "h": box_height, "cx": cx, "cy": cy, "rank": ranks[node_id], "lines": lines, "manual_position": node.get("x") is not None or node.get("y") is not None, "zone_key": _zone_key(zone_value) if zones else "", "column": level}
             if node["type"].casefold() == "membrane" or _zone_key(node.get("type")) == "1":
                 matching = next((z for z in zones if _zone_key(z["label"]) == "1"), None)
                 if matching and matching["id"] in zone_bounds:
@@ -220,8 +357,38 @@ def render_schematic(graph: dict[str, Any], out: Path, font: FontManager, templa
                     layouts[node_id]["cy"] = zy + zh / 2
                     layouts[node_id]["y"] = zy + zh / 2 - box_height / 2
 
+    layout_warnings: list[dict[str, Any]] = []
+    arrangement: dict[tuple[Any, Any], list[str]] = defaultdict(list)
+    for node_id, box in layouts.items():
+        arrangement[(box['zone_key'], box['column'])].append(node_id)
+    rank_width = (content_right - content_left) / max(1, len(ordered))
+    orientation = 'horizontal'
+    if not zones and any(box['w'] + 24 > rank_width for box in layouts.values()):
+        orientation = 'vertical'
+    rank_height = (content_bottom - content_top) / max(1, len(ordered))
+    for (zone_value, level), node_ids in arrangement.items():
+        if orientation == 'vertical':
+            region = (content_left + 8, content_right - 8, content_top + level * rank_height + 10, content_top + (level + 1) * rank_height - 10)
+        else:
+            region = (content_left + level * rank_width + 8, content_left + (level + 1) * rank_width - 8, content_top + 12, content_bottom - 12)
+            if zones and zone_value in zone_bounds:
+                _, zone_y, _, zone_height = zone_bounds[zone_value]
+                region = (region[0], region[1], zone_y + 38, zone_y + zone_height - 12)
+        if not _compact_group(node_ids, layouts, *region):
+            x0, x1, y0, y1 = region
+            overflow = [node_id for node_id in node_ids if layouts[node_id]['x'] < x0 or layouts[node_id]['x'] + layouts[node_id]['w'] > x1 or layouts[node_id]['y'] < y0 or layouts[node_id]['y'] + layouts[node_id]['h'] > y1]
+            overlap = [node_id for index, node_id in enumerate(node_ids) if any(_rectangles_overlap(layouts[node_id], layouts[other]) for other in node_ids[index + 1:])]
+            if overflow or overlap:
+                layout_warnings.append({"nodes": node_ids, "reason": "node dimensions cannot fit the allocated rank/compartment region without overlap", "outside_region": overflow, "overlapping": overlap})
+    graph.setdefault('metadata', {})['layout_orientation'] = orientation
+    routing_obstacles = dict(layouts)
+    if graph.get('edges'):
+        routing_obstacles['__reserved_legend__'] = {'x': width - 228, 'y': 73, 'w': 195, 'h': 50 + len({edge['kind'] for edge in graph['edges']}) * 42}
+
     parts.append('<g id="layer-edges" fill="none" stroke="#34445C">')
     label_parts: list[str] = []
+    edge_routes: list[dict[str, Any]] = []
+    used_channels: list[float] = []
     pair_edges: dict[tuple[str, str], list[str]] = defaultdict(list)
     for edge in graph["edges"]:
         pair_edges[tuple(sorted((edge["src"], edge["dst"])))].append(edge["id"])
@@ -238,7 +405,7 @@ def render_schematic(graph: dict[str, Any], out: Path, font: FontManager, templa
             else:
                 sx, sy, ex, ey = src["cx"] + offset, src["y"] - 5, dst["cx"] + offset, dst["y"] + dst["h"] + 8
             mid_x = (sx + ex) / 2 + 32
-            path = f"M {sx:.2f} {sy:.2f} H {mid_x:.2f} V {ey:.2f} H {ex:.2f}"
+            points = [(sx, sy), (mid_x, sy), (mid_x, ey), (ex, ey)]
             label_x, label_y = mid_x + 8, (sy + ey) / 2
         else:
             if src["cx"] < dst["cx"]:
@@ -247,15 +414,57 @@ def render_schematic(graph: dict[str, Any], out: Path, font: FontManager, templa
                 sx, ex = src["x"] - 6, dst["x"] + dst["w"] + 9
             sy, ey = src["cy"] + offset, dst["cy"] + offset
             mid_x = (sx + ex) / 2
-            path = f"M {sx:.2f} {sy:.2f} H {mid_x:.2f} V {ey:.2f} H {ex:.2f}"
+            points = [(sx, sy), (mid_x, sy), (mid_x, ey), (ex, ey)]
             label_x, label_y = mid_x, (sy + ey) / 2 - 11 if abs(sy - ey) < 5 else (sy + ey) / 2 - 5
-        stroke, markers, _ = edge_style(edge["kind"])
-        edge_id = xid(edge["id"])
-        parts.append(f'<g id="relation-{edge_id}" data-src="{xid(edge["src"])}" data-dst="{xid(edge["dst"])}" data-kind="{edge["kind"]}"><desc>{esc(evidence_desc(edge["evidence"]))}</desc><path id="edge-{edge_id}" d="{path}" {stroke} {markers} stroke-linejoin="round"/></g>')
+        channel_y = None
+        if len(graph["nodes"]) > 2:
+            points, channel_y = _detour_route(points, edge["id"], edge["src"], edge["dst"], routing_obstacles, used_channels, content_top - 20, content_bottom + 16, canvas=(width, height))
+        if channel_y is not None:
+            label_x, label_y = (sx + ex) / 2, channel_y - 9
+        label_box = None
         if edge.get("label"):
             label_width = font.measure(edge["label"], typography["edge_label_size"]) + 12
             label_height = typography["edge_label_size"] + 8
-            label_parts.append(f'<g id="relation-label-{edge_id}"><rect id="relation-label-bg-{edge_id}" x="{label_x - label_width / 2:.2f}" y="{label_y - label_height + 4:.2f}" width="{label_width:.2f}" height="{label_height:.2f}" rx="3" fill="#FFFFFF" fill-opacity="0.96"/><text id="edge-label-{edge_id}" x="{label_x:.2f}" y="{label_y:.2f}" text-anchor="middle" font-family="{esc(font.family)}" font-size="{typography["edge_label_size"]}" fill="#34445C">{esc(edge["label"])}</text></g>')
+            center_x = (sx + ex) / 2
+            candidate_channels = [None if channel_y is None else channel_y] + [y for node_id in layouts for y in (layouts[node_id]['y'] - 42, layouts[node_id]['y'] + layouts[node_id]['h'] + 42)] + [content_top - 12, content_bottom + 8]
+            found_label = False
+            for index, candidate_channel in enumerate(candidate_channels):
+                probe_points = points if index == 0 else [(sx, sy), (sx, candidate_channel), (ex, candidate_channel), (ex, ey)]
+                if candidate_channel is not None:
+                    probe_points = [(x, max(24, min(height - 16, y))) for x, y in probe_points]
+                    candidate_channel = probe_points[1][1]
+                baseline = (candidate_channel - 9) if candidate_channel is not None else label_y
+                baseline = max(content_top + 16, min(content_bottom - 20, baseline))
+                centered_x = max(content_left + label_width / 2, min(content_right - label_width / 2, center_x))
+                probe_box = {'x': centered_x - label_width / 2, 'y': baseline - label_height + 4, 'w': label_width, 'h': label_height}
+                if probe_box['x'] < 24 or probe_box['y'] < 15 or probe_box['x'] + probe_box['w'] > width - 24 or probe_box['y'] + probe_box['h'] > height - 24:
+                    continue
+                if any(_rectangles_overlap(probe_box, box, 2) for box in routing_obstacles.values()):
+                    continue
+                if any(route.get('label_box') and _rectangles_overlap(probe_box, route['label_box'], 4) for route in edge_routes):
+                    continue
+                obstacles = [box for node_id, box in routing_obstacles.items() if node_id not in (edge['src'], edge['dst'])]
+                if any(_segment_intersects_box(probe_points[segment], probe_points[segment + 1], box) for segment in range(len(probe_points) - 1) for box in obstacles):
+                    routed = _grid_route((sx, sy), (ex, ey), obstacles, width, height, via=(centered_x, candidate_channel) if candidate_channel is not None else None)
+                    if routed is None:
+                        continue
+                    probe_points = routed
+                points, channel_y = probe_points, candidate_channel
+                label_x, label_y, label_box = centered_x, baseline, probe_box
+                found_label = True
+                break
+            if not found_label:
+                layout_warnings.append({"edge": edge["id"], "reason": "edge label could not be placed without covering a node or another edge label"})
+        now_crosses = any(_segment_intersects_box(points[index], points[index + 1], box) for index in range(len(points) - 1) for node_id, box in routing_obstacles.items() if node_id not in (edge['src'], edge['dst']))
+        if now_crosses:
+            layout_warnings.append({"edge": edge["id"], "reason": "orthogonal edge crosses a non-endpoint node"})
+        path = ' '.join(('M' if index == 0 else 'L') + f' {x:.2f} {y:.2f}' for index, (x, y) in enumerate(points))
+        stroke, markers, _ = edge_style(edge["kind"])
+        edge_id = xid(edge["id"])
+        parts.append(f'<g id="relation-{edge_id}" data-src="{xid(edge["src"])}" data-dst="{xid(edge["dst"])}" data-kind="{edge["kind"]}"><desc>{esc(evidence_desc(edge["evidence"]))}</desc><path id="edge-{edge_id}" d="{path}" {stroke} {markers} stroke-linejoin="round"/></g>')
+        if label_box is not None:
+            label_parts.append(f'<g id="relation-label-{edge_id}"><rect id="relation-label-bg-{edge_id}" x="{label_box["x"]:.2f}" y="{label_box["y"]:.2f}" width="{label_width:.2f}" height="{label_height:.2f}" rx="3" fill="#FFFFFF" fill-opacity="0.96"/><text id="edge-label-{edge_id}" x="{label_x:.2f}" y="{label_y:.2f}" text-anchor="middle" font-family="{esc(font.family)}" font-size="{typography["edge_label_size"]}" fill="#34445C">{esc(edge["label"])}</text></g>')
+        edge_routes.append({"id": edge["id"], "src": edge["src"], "dst": edge["dst"], "points": points, "channel_y": channel_y, "label_box": label_box})
     parts.append('</g>')
 
     parts.append('<g id="layer-nodes">')
@@ -279,6 +488,63 @@ def render_schematic(graph: dict[str, Any], out: Path, font: FontManager, templa
     parts.extend(label_parts)
     parts.append('</g>')
 
+    annotation_layout: list[dict[str, Any]] = []
+    if graph.get('annotations'):
+        parts.append('<g id="layer-annotations">')
+        font_size = typography['edge_label_size']
+        line_height = font_size + 6
+        legend_obstacle = {'x': width - 228, 'y': 73, 'w': 195, 'h': 50 + len({edge['kind'] for edge in graph['edges']}) * 42}
+        for annotation in graph['annotations']:
+            resolved = []
+            for target in annotation['targets']:
+                matches = [node_id for node_id, node in node_map.items() if target == node_id or normalize_text(target) == normalize_text(node['label'])]
+                if len(matches) == 1 and matches[0] not in resolved:
+                    resolved.append(matches[0])
+            if not resolved:
+                annotation_layout.append({'id': annotation['id'], 'targets': [], 'reason': 'annotation target is absent or ambiguous'})
+                layout_warnings.append({'annotation': annotation['id'], 'reason': 'no unambiguous node target was available for rendering'})
+                continue
+            lines = font.wrap(annotation['text'], min(240, width * 0.28), font_size)
+            box_width = max(font.measure(line, font_size) for line in lines) + 22
+            box_height = max(38, len(lines) * line_height + 20)
+            target = layouts[resolved[0]]
+            candidates = [(target['cx'] - box_width / 2, target['y'] - box_height - 24), (target['cx'] - box_width / 2, target['y'] + target['h'] + 24), (target['x'] - box_width - 24, target['cy'] - box_height / 2), (target['x'] + target['w'] + 24, target['cy'] - box_height / 2)]
+            if annotation.get('x') is not None and annotation.get('y') is not None:
+                explicit_x = float(annotation['x']) * width if 0 <= float(annotation['x']) <= 1 else float(annotation['x'])
+                explicit_y = float(annotation['y']) * height if 0 <= float(annotation['y']) <= 1 else float(annotation['y'])
+                candidates.insert(0, (explicit_x - box_width / 2, explicit_y - box_height / 2))
+
+            def placement(candidate: tuple[float, float], target_id: str) -> tuple[float, dict[str, Any], list[tuple[float, float]]]:
+                x, y = candidate
+                box = {'x': x, 'y': y, 'w': box_width, 'h': box_height}
+                target_box = layouts[target_id]
+                nx = max(target_box['x'], min(target_box['cx'], target_box['x'] + target_box['w']))
+                ny = max(target_box['y'], min(target_box['cy'], target_box['y'] + target_box['h']))
+                ax = max(x, min(nx, x + box_width))
+                ay = max(y, min(ny, y + box_height))
+                points = [(nx, ny), (ax, ay)]
+                score = sum(max(0.0, limit) for limit in (34 - x, 82 - y, x + box_width - width + 34, y + box_height - height + 24)) * 10000
+                obstacles = [node_box for node_id, node_box in layouts.items() if node_id != target_id] + [route['label_box'] for route in edge_routes if route.get('label_box')] + [item['box'] for item in annotation_layout if item.get('box')] + [legend_obstacle]
+                # The connector is intended to end at this target's boundary.
+                score += sum(_rectangles_overlap(box, obstacle) * 100000 for obstacle in obstacles)
+                score += sum(_segment_intersects_box(points[0], points[1], obstacle) * 100000 for obstacle in obstacles)
+                score += abs(x - target['x']) * 0.001 + abs(y - target['y']) * 0.001
+                return score, box, points
+
+            score, chosen_box, connector = min((placement(candidate, resolved[0]) for candidate in candidates), key=lambda value: value[0])
+            annotation_layout.append({'id': annotation['id'], 'targets': resolved, 'box': chosen_box, 'connector_points': connector, 'score': score})
+            if score >= 10000:
+                layout_warnings.append({'annotation': annotation['id'], 'reason': 'annotation or its connector has a canvas or geometry collision', 'score': score})
+            parts.append(f'<g id="annotation-{xid(annotation["id"])}" data-targets="{esc("|".join(resolved))}"><desc>{esc(evidence_desc(annotation["evidence"]))}</desc><rect id="annotation-bg-{xid(annotation["id"])}" x="{chosen_box["x"]:.2f}" y="{chosen_box["y"]:.2f}" width="{chosen_box["w"]:.2f}" height="{chosen_box["h"]:.2f}" rx="6" fill="#FFF8E6" stroke="#92703C" stroke-width="1.2"/>')
+            span_text = ''.join(f'<tspan x="{chosen_box["x"] + chosen_box["w"] / 2:.2f}" y="{chosen_box["y"] + 24 + index * line_height:.2f}">{esc(line)}</tspan>' for index, line in enumerate(lines))
+            parts.append(f'<text id="annotation-text-{xid(annotation["id"])}" text-anchor="middle" font-family="{esc(font.family)}" font-size="{font_size}" fill="#5A4420">{span_text}</text>')
+            for target_id in resolved:
+                _, _, connector = placement((chosen_box['x'], chosen_box['y']), target_id)
+                points_text = ' '.join(f'{x:.2f},{y:.2f}' for x, y in connector)
+                parts.append(f'<polyline id="annotation-link-{xid(annotation["id"])}-{xid(target_id)}" points="{points_text}" fill="none" stroke="#92703C" stroke-width="1.1" stroke-dasharray="4 3"/>')
+            parts.append('</g>')
+        parts.append('</g>')
+
     present = list(dict.fromkeys(edge["kind"] for edge in graph["edges"]))
     if present:
         legend_labels = {"activate": "Activation", "inhibit": "Inhibition", "bind": "Binding", "modify": "Modification", "transport": "Transport", "contain": "Containment", "sequence": "Sequence"}
@@ -296,7 +562,7 @@ def render_schematic(graph: dict[str, Any], out: Path, font: FontManager, templa
         parts.append('<g id="layer-legend"/>')
     parts.append('</svg>')
     layout_rows = [{"id": node_id, **values} for node_id, values in layouts.items()]
-    info = {"width": width, "height": height, "layout": layout_rows, "data_map": [], "warnings": [], "renderer": "layered_barycentric_orthogonal_svg", "zone_count": len(zones)}
+    info = {"width": width, "height": height, "layout": layout_rows, "data_map": [], "warnings": layout_warnings, "renderer": "measured_rank_zone_orthogonal_svg", "zone_count": len(zones), "orientation": orientation, "edge_routes": edge_routes, "annotations": annotation_layout}
     return info, "\n".join(parts) + "\n"
 
 

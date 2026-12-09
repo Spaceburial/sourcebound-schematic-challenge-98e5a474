@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent
-GENERATED_FILENAMES = ("result.json", "probe.json", "materials.json", "brief.json", "graph.json", "entities.json", "relations.json", "evidence.json", "data_map.json", "annotation_check.json", "figure.svg", "figure.pdf", "figure.png", "figure.eps", "figure.tiff", "figure.tif")
+GENERATED_FILENAMES = ("result.json", "probe.json", "materials.json", "brief.json", "graph.json", "render_info.json", "entities.json", "relations.json", "evidence.json", "data_map.json", "annotation_check.json", "figure.svg", "figure.pdf", "figure.png", "figure.eps", "figure.tiff", "figure.tif")
 _ACTIVE: dict[str, Any] = {}
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -69,14 +69,24 @@ def requested_exports(bundle: dict[str, Any], raw: dict[str, Any] | None) -> tup
     case = bundle.get("case", {})
     output = case.get("output") if isinstance(case.get("output"), dict) else {}
     contract = bundle.get("contract") if isinstance(bundle.get("contract"), dict) else None
-    contract_exports = contract.get("export") if contract and isinstance(contract.get("export"), dict) else (contract if contract and not ({"properties", "$schema"} & set(contract)) else None)
+    contract_exports = None
+    if contract:
+        candidate = contract.get("export", contract.get("constraints"))
+        if isinstance(candidate, dict):
+            contract_exports = candidate
+        else:
+            literal_keys = {"png_dpi", "raster_dpi", "resolution_dpi", "formats", "file_formats", "required_formats", "color_space", "colour_space", "color_mode", "colour_mode"}
+            contract_exports = {key: contract[key] for key in literal_keys if key in contract and not isinstance(contract[key], (dict, list))} or None
     containers = [graph.get("export"), graph.get("constraints"), case.get("constraints"), case.get("export"), output.get("export"), contract_exports]
     dpi_values: list[Any] = []
     format_values: list[Any] = []
     color_values: list[Any] = []
 
     def visit(value: Any, depth: int = 0) -> None:
-        if depth > 6 or not isinstance(value, dict) or ({"properties", "$schema"} & set(value)):
+        if depth > 6 or not isinstance(value, dict):
+            return
+        schema_keys = {"properties", "$schema", "items", "required", "enum", "minimum", "maximum", "minItems", "maxItems", "fields"}
+        if schema_keys & set(value) or value.get("type") in {"object", "array", "string", "integer", "number", "boolean", "null"}:
             return
         for key, item in value.items():
             normalized = str(key).casefold().replace("-", "_")
@@ -133,6 +143,89 @@ def requested_exports(bundle: dict[str, Any], raw: dict[str, Any] | None) -> tup
     return {"png_dpi": png_dpi, "formats": sorted(required_formats), "color_space": color_space}, issues
 
 
+def _schema_violations(value: Any, schema: Any, path: str, root_schema: dict[str, Any], depth: int = 0) -> list[str]:
+    if depth > 8 or not isinstance(schema, dict):
+        return []
+    reference = schema.get("$ref")
+    if isinstance(reference, str) and reference.startswith("#/"):
+        target: Any = root_schema
+        for token in reference[2:].split("/"):
+            if not isinstance(target, dict):
+                return []
+            target = target.get(token.replace("~1", "/").replace("~0", "~"))
+        return _schema_violations(value, target, path, root_schema, depth + 1)
+    expected = schema.get("type")
+    types = expected if isinstance(expected, list) else [expected] if isinstance(expected, str) else []
+    python_types = {"object": dict, "array": list, "string": str, "number": (int, float), "integer": int, "boolean": bool, "null": type(None)}
+    if types and not any(kind in python_types and isinstance(value, python_types[kind]) and (kind not in ("integer", "number") or not isinstance(value, bool)) for kind in types):
+        return [f"{path}: expected {expected!r}, got {type(value).__name__}"]
+    if "enum" in schema and value not in schema["enum"]:
+        return [f"{path}: value is outside the declared enum"]
+    for constraint in ("allOf",):
+        for branch in schema.get(constraint, []):
+            failure = _schema_violations(value, branch, path, root_schema, depth + 1)
+            if failure:
+                return failure
+    for constraint in ("anyOf", "oneOf"):
+        branches = schema.get(constraint, [])
+        if branches and not any(not _schema_violations(value, branch, path, root_schema, depth + 1) for branch in branches):
+            return [f"{path}: no {constraint} branch matches"]
+    if isinstance(value, str):
+        if "minLength" in schema and len(value) < schema["minLength"] or "maxLength" in schema and len(value) > schema["maxLength"]:
+            return [f"{path}: string length is outside declared bounds"]
+        if schema.get("pattern") and not re.search(schema["pattern"], value):
+            return [f"{path}: string does not match the declared pattern"]
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"] or "maximum" in schema and value > schema["maximum"]:
+            return [f"{path}: number is outside declared bounds"]
+    if isinstance(value, dict):
+        for field in schema.get("required", []):
+            if field not in value:
+                return [f"{path}: required property {field!r} is missing"]
+        for key, subschema in (schema.get("properties") or {}).items():
+            if key in value:
+                violations = _schema_violations(value[key], subschema, f"{path}.{key}", root_schema, depth + 1)
+                if violations:
+                    return violations
+    if isinstance(value, list):
+        if "minItems" in schema and len(value) < schema["minItems"] or "maxItems" in schema and len(value) > schema["maxItems"]:
+            return [f"{path}: array length is outside declared bounds"]
+        if schema.get("items"):
+            for index, item in enumerate(value):
+                violations = _schema_violations(item, schema["items"], f"{path}[{index}]", root_schema, depth + 1)
+                if violations:
+                    return violations
+    return []
+
+
+def validate_result_contract(result: dict[str, Any], bundle: dict[str, Any], out: Path) -> list[dict[str, str]]:
+    contract = bundle.get("contract")
+    problems: list[str] = []
+    if isinstance(contract, dict):
+        if "properties" in contract:
+            schema = contract
+        elif "fields" in contract and isinstance(contract["fields"], (dict, list)):
+            fields = contract["fields"]
+            schema = {"type": "object", "required": fields if isinstance(fields, list) else list(fields), "properties": fields if isinstance(fields, dict) else {}}
+        else:
+            schema = {"type": "object", "required": list(contract), "properties": contract}
+        problems.extend(_schema_violations(result, schema, "output_contract", schema))
+    file_fields = {"editable_source", "editable_file", "source_file", "source_svg", "svg", "eps", "tiff", "tif", "exports", "export_files", "rendered_exports", "pdf", "png", "preview", "rendered_preview", "preview_png", "source_map", "data_map", "graph", "editable_graph", "render_info", "entities", "entity_table", "relations", "relation_table", "brief", "materials", "annotation_check", "probe", "result", "result_file"}
+    for field in bundle.get("contract_fields", []):
+        key = field.strip().casefold().replace("-", "_").replace(" ", "_")
+        if key not in file_fields and "export" not in key:
+            continue
+        values = result.get(field) if isinstance(result.get(field), list) else [result.get(field)]
+        for value in values:
+            if not isinstance(value, str):
+                problems.append(f"output_contract.{field}: missing nonempty file reference")
+                continue
+            path = Path(value)
+            if path.is_absolute() or path.name != value or not (out / value).is_file() or (out / value).stat().st_size == 0:
+                problems.append(f"output_contract.{field}: referenced file is absent, empty or outside the output directory: {value}")
+    return [{"field": "output_contract.content", "reason": problem} for problem in problems]
+
+
 def normalize_workorder(value: str | None) -> str | None:
     mapping = {"schematic": "concept", "concept": "concept", "chart": "chart", "pathway": "pathway", "edit": "edit", "source_value_chart": "chart", "biological_mechanism_pathway": "pathway", "editable_relationship_schematic": None}
     return mapping.get(value, value) if value else None
@@ -165,15 +258,20 @@ def mirror_contract(result: dict[str, Any], bundle: dict[str, Any], graph: dict[
         "editable_source": artifact.get("editable_source"), "editable_file": artifact.get("editable_source"), "source_file": artifact.get("editable_source"), "source_svg": artifact.get("editable_source"), "svg": artifact.get("editable_source"),
         "exports": artifact.get("exports"), "export_files": artifact.get("exports"), "rendered_exports": artifact.get("exports"), "pdf": "figure.pdf" if "figure.pdf" in artifact.get("exports", []) else None, "png": "figure.png" if "figure.png" in artifact.get("exports", []) else None,
         "preview": artifact.get("preview"), "rendered_preview": artifact.get("preview"), "preview_png": "figure.png" if "figure.png" in artifact.get("exports", []) else None,
+        "eps": "figure.eps" if "figure.eps" in artifact.get("exports", []) else None, "tiff": "figure.tiff" if "figure.tiff" in artifact.get("exports", []) else None, "tif": "figure.tiff" if "figure.tiff" in artifact.get("exports", []) else None,
+        "png_dpi": (artifact.get("export_requirements") or {}).get("png_dpi"), "color_space": artifact.get("pdf_color_space"),
         "artifacts": artifact, "artifact_files": artifact, "figure": artifact,
         "entities": "entities.json", "entity_table": "entities.json", "relations": "relations.json", "relation_table": "relations.json", "graph": "graph.json", "editable_graph": "graph.json", "brief": "brief.json", "materials": "materials.json",
-        "data_map": "data_map.json", "source_map": "data_map.json", "annotation_check": "annotation_check.json", "probe": "probe.json",
+        "render_info": "render_info.json", "data_map": "data_map.json" if graph.get("kind") == "chart" else "evidence.json", "source_map": "data_map.json" if graph.get("kind") == "chart" else "evidence.json", "annotation_check": "annotation_check.json", "probe": "probe.json",
         "result": "result.json", "result_file": "result.json",
     }
     for field in bundle.get("contract_fields", []):
         if field in result:
             continue
         key = field.strip().casefold().replace("-", "_").replace(" ", "_")
+        if key == "parse_status":
+            result[field] = result["parse"]["status"]
+            continue
         value = aliases.get(key)
         if value is None and any(token in key for token in ("editable", "source_file", "source_svg")):
             value = artifact.get("editable_source")
@@ -372,6 +470,7 @@ def main(argv: list[str] | None = None) -> int:
         verification.append({"check": "every rendered data mark maps to table/column/row/value", "result": "pass" if mapping_ok else "fail", "mapped": len(mapped), "failures": mapping_failures[:30]})
 
     result["artifact"] = artifact
+    dump_json(out / "render_info.json", render_info)
     result["evidence"] = evidence_rows
     result["sources"] = source_manifest(bundle)
     result["verification"] = verification
@@ -380,6 +479,9 @@ def main(argv: list[str] | None = None) -> int:
     result["summary"] = {"workorder": graph.get("kind"), "entities": len(graph.get("nodes", [])), "relations": len(graph.get("edges", [])), "series": len(graph.get("series", [])), "data_points": sum(len(item.get("rows", [])) for item in graph.get("series", [])), "editable_svg": (out / "figure.svg").is_file(), "pdf": (out / "figure.pdf").is_file(), "png": (out / "figure.png").is_file(), "elapsed_seconds": round(time.monotonic() - started, 3)}
 
     mirror_contract(result, bundle, graph, render_info)
+    contract_issues = validate_result_contract(result, bundle, out)
+    result["missing_information"].extend(contract_issues)
+    verification.append({"check": "declared output_contract field types and file references", "result": "pass" if not contract_issues else "fail", "issues": contract_issues})
     required_input_failure = any(item["field"] in ("case", "case_id", "output_contract", "materials", "graph") for item in result["missing_information"])
     has_figure = (out / "figure.svg").is_file()
     has_exports = (out / "figure.pdf").is_file() and (out / "figure.png").is_file()
@@ -392,7 +494,9 @@ def main(argv: list[str] | None = None) -> int:
     # Re-mirror status-derived aliases after final status determination.
     for field in bundle.get("contract_fields", []):
         key = field.strip().casefold().replace("-", "_").replace(" ", "_")
-        if "status" in key:
+        if key == "parse_status":
+            result[field] = result["parse"]["status"]
+        elif "status" in key:
             result[field] = result["case_status"]
         elif "summary" in key:
             result[field] = result["summary"]
